@@ -846,3 +846,27 @@ test('запись на анализ по назначению узнаётся 
   assert.equal(h.seen[0].scenario, 'shiftLab');
   assert.equal(h.seen[0].appointmentId, 77);
 });
+
+test('пояснения про отсеянные по адресу кабинеты: в холостом прогоне есть, в журнале поиска нет', async () => {
+  const h = harness({ search: async () => ({ candidates: [], rejected: [], notes: [], info: ['Пропущено кабинетов по другому адресу: 1'] }) });
+  h.runner.setTargets([target]);
+  const report = await h.runner.dryRun();
+  assert.match(report.items[0].notes.join(' '), /по другому адресу: 1/);
+  h.runner.confirmDryRun(report.id);
+  await h.runner.start();
+  await h.runner.tick();
+  assert.ok(!h.events.some((e) => e.type === 'log' && /по другому адресу/.test(e.payload.msg)));
+});
+
+test('окошек нет: строка в журнале на каждую проверку, панель видит итог', async () => {
+  const h = harness({ search: async () => ({ candidates: [], rejected: [], notes: [], info: ['Пропущено кабинетов по другому адресу: 1 (x)'] }) });
+  h.runner.setTargets([target]);
+  h.runner.confirmDryRun((await h.runner.dryRun()).id);
+  await h.runner.start();
+  const logs = () => h.events.filter((e) => e.type === 'log').map((e) => e.payload.msg);
+  await h.runner.tick();
+  h.advance(30000);
+  await h.runner.tick();
+  assert.deepEqual(logs(), ['Кровь: окошек на нужное время и место пока нет', 'Кровь: окошек на нужное время и место пока нет']);
+  assert.equal(h.runner.status().targets[0].lastResult, 'окошек на нужное время и место пока нет');
+});

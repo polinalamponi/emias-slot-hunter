@@ -191,3 +191,23 @@ test('get(): повторный 401 бросает SessionError', async () => {
   });
   await assert.rejects(() => api.get('v2/policy/list'), SessionError);
 });
+
+// Цели визита для записи без направления сайт спрашивает GET-запросом с
+// полисом и датой рождения в адресе; запрос уходит только на сам ЕМИАС.
+test('getForPatient: GET на /api-eip/ с параметрами, полисом и датой рождения в адресе', async () => {
+  const calls = [];
+  const api = createApi({
+    session: fakeSession(), errors, now: () => 0,
+    fetch: async (url, opts) => { calls.push({ url, opts }); return { ok: true, status: 200, text: async () => '{"payload":[]}' }; },
+  });
+  await api.getForPatient('v7/inquiryPurpose/getInquiryPurpose', { isMainPage: false, specialityCode: '2001,2002' });
+  const u = new URL(calls[0].url, 'https://emias.info');
+  assert.equal(u.pathname, '/api-eip/v7/inquiryPurpose/getInquiryPurpose');
+  assert.equal(calls[0].url.startsWith('/api-eip/'), true);
+  assert.equal(calls[0].opts.method, 'GET');
+  assert.equal(calls[0].opts.body, undefined);
+  assert.equal(u.searchParams.get('specialityCode'), '2001,2002');
+  assert.equal(u.searchParams.get('isMainPage'), 'false');
+  assert.equal(u.searchParams.get('omsNumber'), OMS);
+  assert.equal(u.searchParams.get('birthDate'), BIRTH);
+});

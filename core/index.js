@@ -140,7 +140,12 @@
     const sharedTimer = channel ? createSharedTimer(timer, now) : null;
     // filters нужен раннеру для страховочного предупреждения «адрес не подошёл
     // под фильтр» с теми же правилами мульти-фильтра, что и в targets.search().
-    const runner = M.createRunner({ targets, api, session, timer: sharedTimer ? sharedTimer.tick : timer, now, emit, config: safeConfig, filters });
+    // Для кого ищем: null — сам вошедший человек, иначе ключ другого человека
+    // из аккаунта (последние 4 цифры полиса и дата рождения, см. usePerson).
+    let currentPerson = null;
+    let baseIdentity = null;
+    const runner = M.createRunner({ targets, api, session, timer: sharedTimer ? sharedTimer.tick : timer, now, emit, config: safeConfig, filters,
+      currentPerson: () => currentPerson });
 
     // «Одна активная вкладка». Идентификатор экземпляра — по умолчанию
     // случайный (можно задать явно через instanceId — понадобилось тестам,
@@ -259,7 +264,63 @@
         throw new IdentityError('не удалось определить полис и дату рождения. Откройте раздел «Записи» на сайте и попробуйте снова');
       }
       session.setIdentity(id);
+      // init() всегда возвращает охотника к тому, кто вошёл на сайт; другого
+      // человека обвязка выбирает заново через usePerson().
+      baseIdentity = { oms: id.oms, birth: id.birth };
+      currentPerson = null;
       return { ok: true };
+    }
+
+    /* ---- для кого ищем: люди, прикреплённые к аккаунту ----
+       ЕМИАС отдаёт в v2/policy/list все полисы аккаунта (свой, детей и т. п.)
+       с датами рождения, а искать и записывать по ним можно тем же входом:
+       полис и дата рождения уходят в теле каждого запроса. Идею и первую
+       версию предложил userspoon (PR #17). Чтобы в настройках не лежал
+       полный номер чужого полиса, человека запоминаем по последним 4 цифрам
+       и дате рождения, а полный номер каждый раз берём из ответа ЕМИАС. */
+    const personKey = (oms, birth) => String(oms).slice(-4) + '|' + String(birth).slice(0, 10);
+    const personLabel = (oms, birth) => `полис …${String(oms).slice(-4)} · ${String(birth).slice(0, 10).split('-').reverse().join('.')}`;
+
+    async function accountPolicies() {
+      const r = await api.get('v2/policy/list');
+      if (!r.ok || !r.json) throw new Error((r.explained && r.explained.message) || 'ЕМИАС не отдал список полисов');
+      const list = (r.json.payload && r.json.payload.policies) || [];
+      return list
+        .map((p) => ({ oms: p && p.omsNumber != null ? String(p.omsNumber) : '', birth: String((p && p.birthDate) || '').slice(0, 10) }))
+        .filter((p) => p.oms && /^\d{4}-\d{2}-\d{2}$/.test(p.birth));
+    }
+
+    async function listPeople() {
+      const own = baseIdentity && baseIdentity.oms;
+      const out = [];
+      for (const p of await accountPolicies()) {
+        const key = personKey(p.oms, p.birth);
+        if (out.some((x) => x.key === key)) continue;
+        out.push({ key, self: p.oms === own, label: personLabel(p.oms, p.birth) });
+      }
+      // Себя ставим первым: «вы» — привычная точка отсчёта.
+      return out.sort((a, b) => (b.self ? 1 : 0) - (a.self ? 1 : 0));
+    }
+
+    // key null (или ключ самого вошедшего) — искать для себя.
+    async function usePerson(key) {
+      if (!baseIdentity) throw new Error('сначала нужен вход в ЕМИАС');
+      if (!key || key === personKey(baseIdentity.oms, baseIdentity.birth)) {
+        session.setIdentity(baseIdentity);
+        currentPerson = null;
+        return { self: true };
+      }
+      // Один и тот же полис ЕМИАС может прислать дважды — это не повод путаться.
+      const found = [...new Map((await accountPolicies())
+        .filter((p) => personKey(p.oms, p.birth) === key).map((p) => [p.oms, p])).values()];
+      if (found.length !== 1) {
+        throw new Error(found.length
+          ? 'В аккаунте несколько полисов с такими цифрами и датой рождения. Выберите, для кого искать, заново'
+          : 'Человека, для которого шёл поиск, больше нет в аккаунте ЕМИАС. Выберите, для кого искать, заново');
+      }
+      session.setIdentity({ oms: found[0].oms, birth: found[0].birth });
+      currentPerson = key;
+      return { self: false, label: personLabel(found[0].oms, found[0].birth) };
     }
 
     // Список целей нормализуем перед передачей раннеру: keepImproving по
@@ -274,8 +335,17 @@
     return {
       init,
       discover: () => discover.list(),
+      // Запись к врачу без направления: список специальностей и цели визита.
+      specialities: () => discover.specialities(),
+      specialityPurposes: (option) => discover.purposes(option),
+      listPeople: () => listPeople(),
+      usePerson: (key) => usePerson(key),
+      currentPerson: () => currentPerson,
       setTargets: (list) => runner.setTargets(list.map(normalizeTarget)),
       dryRun: () => runner.dryRun(),
+      // Изменить условия, не останавливая поиск: см. preview/replaceTargets в core/runner.js.
+      previewTargets: (list) => runner.preview(list.map(normalizeTarget)),
+      replaceTargets: (reportId) => runner.replaceTargets(reportId),
       confirmDryRun: (id) => runner.confirmDryRun(id),
       start: async () => {
         // Гейт холостого прогона проверяем ПЕРВЫМ: если runner.start() бросит

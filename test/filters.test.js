@@ -210,3 +210,24 @@ test('addressMatches: ё и е не различаются', () => {
   assert.equal(addressMatches('Королёв К.К.', 'королев'), true);
   assert.equal(addressMatches('Королев К.К.', 'Королёв'), true);
 });
+
+test('перенос в даты с «искать ещё раньше»: запись уже в датах — дальше только раньше неё, без кругов', () => {
+  const appts = [{ id: 5, startTime: '2026-09-30T09:36:00', endTime: '2026-09-30T09:48:00', lpuAddress: 'улица Тестовая, д. 1' }];
+  const t = { ...base, current: '2026-09-30T09:36:00+03:00', selfId: 5, source: { appointmentId: 5 },
+    anyTime: true, keepImproving: true, dateFrom: '2026-09-29', dateTo: '2026-09-30' };
+  const at = (iso) => f.pickSlots({ slots: [slot(iso)], target: t, now: NOW, appointments: appts, addressOf: () => 'улица Тестовая, д. 1' });
+  assert.equal(at('2026-09-30T08:00:00+03:00').ok.length, 1, 'раньше текущей — подходит');
+  assert.equal(at('2026-09-30T11:00:00+03:00').ok.length, 0, 'позже текущей внутри дат — уже не подходит');
+  // После переноса на 8:00 обратно на 9:36 не уходит.
+  const back = f.pickSlots({ slots: [slot('2026-09-30T09:36:00+03:00')], target: { ...t, current: '2026-09-30T08:00:00+03:00' }, now: NOW,
+    appointments: [{ ...appts[0], startTime: '2026-09-30T08:00:00', endTime: '2026-09-30T08:12:00' }], addressOf: () => 'улица Тестовая, д. 1' });
+  assert.equal(back.ok.length, 0);
+});
+
+test('перенос в даты: запись ещё вне дат — подходит и окошко позже неё (как раньше)', () => {
+  const appts = [{ id: 5, startTime: '2026-09-26T09:00:00', endTime: '2026-09-26T09:12:00', lpuAddress: 'улица Тестовая, д. 1' }];
+  const t = { ...base, current: '2026-09-26T09:00:00+03:00', selfId: 5, source: { appointmentId: 5 },
+    anyTime: true, keepImproving: true, dateFrom: '2026-09-29', dateTo: '2026-09-30' };
+  const r = f.pickSlots({ slots: [slot('2026-09-30T11:00:00+03:00')], target: t, now: NOW, appointments: appts, addressOf: () => 'улица Тестовая, д. 1' });
+  assert.equal(r.ok.length, 1);
+});

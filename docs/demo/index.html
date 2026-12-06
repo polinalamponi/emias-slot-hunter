@@ -65,6 +65,17 @@
               { startTime: day(plus) + 'T11:30:00+03:00', endTime: day(plus) + 'T11:45:00+03:00' } ] } ] })),
   } };
 
+  const specialities = { payload: [
+    { code: 'therapist', title: 'Терапевт', specialities: [{ specialityCode: 2001 }] },
+    { code: 'ent', title: 'Оториноларинголог (ЛОР)', specialities: [{ specialityCode: 2004 }] },
+    { code: 'surgeon', title: 'Хирург', specialities: [{ specialityCode: 2008 }] },
+    { code: 'derm', title: 'Дерматовенеролог', specialities: [{ specialityCode: 2006, ignoreAttachment: true }] },
+  ] };
+  const purposes = { payload: [
+    { title: 'Плохое самочувствие или боль', inquiryPurposeId: 61, inquiryPurposeCode: 251 },
+    { title: 'Оформление документов', inquiryPurposeId: 63, inquiryPurposeCode: 255 },
+  ] };
+
   const reply = (json) => new Response(JSON.stringify(json), { status: 200, headers: { 'Content-Type': 'application/json' } });
   const fakeFetch = async (url) => {
     url = String(url);
@@ -73,6 +84,10 @@
     if (url.includes('getDoctorsInfo')) return reply(resources);
     if (url.includes('getAvailableResourceScheduleInfo')) return reply(schedule);
     if (url.includes('policy/list')) return reply({ payload: [] });
+    // Запись к врачу без направления: список специальностей и цели визита.
+    if (url.includes('getSpecialitiesInfo')) return reply(specialities);
+    if (url.includes('v2/policy')) return reply({ payload: { patient: { attachments: [{ lpu: { lpuType: { id: 1 } } }] } } });
+    if (url.includes('getInquiryPurpose')) return reply(purposes);
     return reply({ payload: {} });
   };
 

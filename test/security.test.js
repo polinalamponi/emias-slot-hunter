@@ -48,7 +48,7 @@ test('шапка: обновления приходят только из вет
 // в карточке благодарности после записи. Человек открывает её сам; скрипт по
 // ней ничего не запрашивает. Разрешена ровно эта строка, ровно один раз,
 // и только как href ссылки с rel="noopener noreferrer".
-const DONATE_URL = 'https://t.tb.ru/pm_short/6lKWxzCflJH';
+const DONATE_URL = 'https://c2c.cbrpay.ru/BS1I0079PBLUDVTL90SRPEFL3GOV6RE4';
 
 test('код: единственный внешний адрес — ссылка на перевод автору, и она только ссылка', () => {
   const { body } = split();

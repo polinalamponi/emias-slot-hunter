@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ЕМИАС: охотник за слотами
 // @namespace    https://github.com/polinalamponi/emias-slot-hunter
-// @version      0.1.7.1
+// @version      0.1.8
 // @description  Следит за расписанием ЕМИАС и ловит освободившиеся слоты: записывает по направлению и переносит записи на более раннее время
 // @author       polinalamponi
 // @homepageURL  https://github.com/polinalamponi/emias-slot-hunter
@@ -22,7 +22,7 @@
 (function (root) {
   'use strict';
 
-  const VERSION = '0.1.7.1';
+  const VERSION = '0.1.8';
   const TZ = 'Europe/Moscow';
 
   function createUtil() {
@@ -163,7 +163,9 @@
   function addressMatches(address, s) {
     const f = parseAddressFilter(s);
     if (!f.any.length && !f.none.length) return true;
-    const a = String(address || '').toLowerCase().replace(/ё/g, 'е');
+    // Пробелы приводим к одному обычному так же, как в ключах фильтра: иначе
+    // двойной или неразрывный пробел в адресе от ЕМИАС отсёк бы нужное здание.
+    const a = String(address || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
     if (f.none.some((kw) => a.includes(kw))) return false;
     if (!f.any.length) return true;
     return f.any.some((kw) => a.includes(kw));
@@ -218,7 +220,49 @@
       return true;
     }
 
-    function pickSlots({ slots, target: t, now, appointments, addressOf }) {
+    // anyTime («перенести в выбранные даты, даже позже текущей записи»)
+    // нужен, только пока текущая запись вне выбранных дней, времени и адреса.
+    // Как только запись туда попала (охотник перенёс её или она там и была),
+    // искать дальше имеет смысл только раньше неё. Иначе при «после записи
+    // искать ещё раньше» охотник гонял запись по кругу внутри дня: 9:36 →
+    // 8:00 (ближе к текущей) → 9:36 (теперь ближе она) → …
+    function currentInWindow(t, appointments) {
+      if (!t.current) return false;
+      const day = String(t.current).slice(0, 10);
+      if (t.onlyDay && day !== t.onlyDay) return false;
+      if (t.dateFrom && day < t.dateFrom) return false;
+      if (t.dateTo && day > t.dateTo) return false;
+      const hhmm = slotHHMM(t.current);
+      if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) {
+        if (hhmm < t.timeFrom && hhmm > t.timeTo) return false;
+      } else {
+        if (t.timeFrom && hhmm < t.timeFrom) return false;
+        if (t.timeTo && hhmm > t.timeTo) return false;
+      }
+      if (t.addressContains) {
+        const selfId = t.selfId != null ? t.selfId : (t.source && t.source.appointmentId);
+        const self = (appointments || []).find((a) => String(a.id) === String(selfId));
+        if (!self || !addressMatches(self.lpuAddress, t.addressContains)) return false;
+      }
+      return true;
+    }
+
+    // Цель с учётом текущей записи: anyTime снимается, если запись уже в
+    // выбранном окне (см. currentInWindow). И отбор, и порядок кандидатов
+    // считаются по ней.
+    // Только при «после записи искать ещё раньше» (keepImproving): без него
+    // цель после первого переноса выполнена и кругов не бывает, а запрос
+    // «в этот день в любое время» человек мог сделать сознательно. И не для
+    // onlyIfConflict: там запись нужно увести из конфликта и внутри окна.
+    function effectiveTarget(t, appointments) {
+      if (!t.anyTime || !t.current || t.near || !t.keepImproving || t.onlyIfConflict) return t;
+      // Окно задают дни (мастер ставит anyTime только с днём или датами).
+      if (!t.onlyDay && !t.dateFrom && !t.dateTo) return t;
+      return currentInWindow(t, appointments) ? { ...t, anyTime: false } : t;
+    }
+
+    function pickSlots({ slots, target, now, appointments, addressOf }) {
+      const t = effectiveTarget(target, appointments);
       const cur = t.current ? toMs(t.current) : null;
       const ok = [];
       const rejected = [];
@@ -278,7 +322,7 @@
     // parseAddressFilter/addressMatches отдаем и здесь: коллеги берут соседей
     // через фабрики (createTargets({ filters })), и targets.search() зовёт
     // именно filters.addressMatches.
-    return { pickSlots, travelOk, slotComparator, addressMatches };
+    return { pickSlots, travelOk, slotComparator, addressMatches, effectiveTarget };
   }
 
   const api = { createFilters, parseAddressFilter, addressMatches };
@@ -471,7 +515,17 @@
       return request('GET', path, undefined, retried);
     }
 
-    return { post, get, backoffUntil: () => backoffUntil, SessionError };
+    // GET с полисом и датой рождения в адресе запроса: так сайт ЕМИАС
+    // спрашивает цели визита для записи к врачу без направления
+    // (v7/inquiryPurpose/getInquiryPurpose). Запрос, как и все остальные,
+    // уходит только на сам emias.info.
+    function getForPatient(path, params) {
+      const id = session.identity();
+      const query = new URLSearchParams({ ...params, omsNumber: id.oms, birthDate: id.birth });
+      return request('GET', path + '?' + query.toString(), undefined, false);
+    }
+
+    return { post, get, getForPatient, backoffUntil: () => backoffUntil, SessionError };
   }
 
   const api = { createApi, SessionError };
@@ -585,7 +639,90 @@
       return out;
     }
 
-    return { list };
+    /* ---- запись к врачу без направления (по специальности) ----
+       Запросы те же, что делает сам сайт ЕМИАС в «Записаться к врачу»;
+       их последовательность подсмотрел ghzym (форк ghzym/emias-slot-hunter). */
+
+    // Специальности, к которым можно записаться самому. Один код ЕМИАС
+    // открывает в первой группе, где он встречается, поэтому повторы в
+    // следующих группах пропускаем. Платные, «по справке», отдельная форма
+    // записи и выбор филиала показываем серым: охотник их пока не умеет.
+    async function specialities() {
+      const res = await api.post('v7/saOrchestrator/getSpecialitiesInfo', { isChatBotEnabled: false });
+      if (!res.ok) throw new Error((res.explained && res.explained.message) || 'ЕМИАС не отдал список специальностей');
+      const groups = res.json && res.json.payload;
+      if (!Array.isArray(groups)) throw new Error('ЕМИАС отдал список специальностей в незнакомом виде');
+      const out = [];
+      const seen = new Set();
+      for (const g of groups) {
+        const title = g && typeof g.title === 'string' ? g.title.trim() : '';
+        if (!title || g.code === 'pin') continue;
+        const members = [];
+        for (const sp of (Array.isArray(g.specialities) ? g.specialities : [])) {
+          const code = String(sp && sp.specialityCode != null ? sp.specialityCode : '');
+          if (!/^\d+$/.test(code) || seen.has(code)) continue;
+          seen.add(code);
+          members.push({
+            code,
+            paid: sp.paid === true,
+            certificate: Array.isArray(sp.certificates) && sp.certificates.length > 0,
+            multipleClinics: sp.isMultipleLpuSpeciality === true,
+            clinicSelection: sp.ignoreAttachment === true,
+          });
+        }
+        if (!members.length) continue;
+        const usable = members.filter((m) => !m.paid && !m.certificate);
+        let reason = null;
+        if (!usable.length) reason = 'К этому врачу записывают только платно или по справке';
+        else if (usable.some((m) => m.multipleClinics)) reason = 'ЕМИАС записывает к этому врачу через отдельную форму, охотник её пока не умеет';
+        else if (usable.some((m) => m.clinicSelection)) reason = 'Для записи нужно выбрать филиал, охотник это пока не умеет';
+        const codes = (usable.length ? usable : members).map((m) => m.code);
+        out.push({
+          id: 'spec:' + codes[0], scenario: 'bookSpeciality', title, current: null, address: null, deadline: null,
+          supported: !reason, unsupportedReason: reason, source: { group: g.code || null, codes },
+        });
+      }
+      return out.sort((a, b) => a.title.localeCompare(b.title, 'ru'));
+    }
+
+    // Цели визита для выбранной специальности. Сайт спрашивает их с типами
+    // поликлиник, к которым прикреплён человек (v2/policy). Вложенные цели
+    // разворачиваем в «Раздел / цель»; телемедицину пропускаем: охотник
+    // записывает только на очный приём.
+    async function purposes(option) {
+      const pol = await api.post('v2/policy', { typeAttach: [0, 1, 2, 3], onlyMoscowPolicy: false });
+      const patient = pol.ok && pol.json && pol.json.payload && pol.json.payload.patient;
+      if (!patient) throw new Error((pol.explained && pol.explained.message) || 'ЕМИАС не отдал прикрепление к поликлинике');
+      const types = [...new Set((Array.isArray(patient.attachments) ? patient.attachments : [])
+        .map((a) => Number(a && a.lpu && a.lpu.lpuType && a.lpu.lpuType.id)).filter((n) => n > 0))];
+      const codes = (option && option.source && option.source.codes) || [];
+      const res = await api.getForPatient('v7/inquiryPurpose/getInquiryPurpose', {
+        isMainPage: false, isReferral: false, lpuTypeId: types.join(','), specialityCode: codes.join(','),
+      });
+      const list = res.ok && res.json && res.json.payload;
+      if (!Array.isArray(list)) throw new Error((res.explained && res.explained.message) || 'ЕМИАС не отдал цели визита для этого врача');
+      const out = [];
+      const add = (p, form, prefix) => {
+        const own = String((p && (p.title || p.purposeName)) || '').trim();
+        const title = prefix && own ? prefix + ' / ' + own : (own || prefix);
+        const f = (p && p.receptionForm && p.receptionForm.code) || form;
+        const nested = Array.isArray(p && p.purpose) ? p.purpose : [];
+        if (nested.length) { nested.forEach((c) => add(c, f, title)); return; }
+        const id = Number(p && p.inquiryPurposeId);
+        const code = Number(p && p.inquiryPurposeCode);
+        if (!title || !(id > 0) || !(code > 0) || f === 'telemedicine') return;
+        const allowed = (Array.isArray(p.groupMedicalSpeciality) ? p.groupMedicalSpeciality : [])
+          .flatMap((g) => (g && Array.isArray(g.specialities) ? g.specialities : []))
+          .map((sp) => String(sp && sp.code)).filter((c) => /^\d+$/.test(c));
+        const lpuTypeIds = (Array.isArray(p.lpuTypeId) ? p.lpuTypeId : []).map(Number).filter((n) => n > 0);
+        out.push({ inquiryPurposeId: id, inquiryPurposeCode: code, title, allowed, lpuTypeIds });
+      };
+      list.forEach((p) => add(p, null, ''));
+      if (!out.length) throw new Error('К этому врачу ЕМИАС сейчас не предлагает записи на очный приём');
+      return out;
+    }
+
+    return { list, specialities, purposes };
   }
 
   const api = { createDiscover };
@@ -596,7 +733,8 @@
 /* ---- core/targets.js ---- */
 // core/targets.js — новая запись по направлению: на анализ крови (bookLab), к врачу
 // (bookDoctor), на исследование (bookLdp) — и перенос существующих записей
-// (shiftLab, shiftLdp, shiftDoctor).
+// (shiftLab, shiftLdp, shiftDoctor), а также запись к врачу без направления,
+// по специальности (bookSpeciality).
 (function (root) {
   'use strict';
 
@@ -607,9 +745,16 @@
     // bookReferral — направление непонятного вида) в v0.1 не
     // реализовано: явный белый список не даёт случайно уйти в сетевой
     // запрос с недостающими полями (например, appointmentId === undefined).
-    const SUPPORTED_SCENARIOS = new Set(['bookLab', 'shiftLab', 'shiftLdp', 'shiftDoctor', 'bookDoctor', 'bookLdp']);
+    const SUPPORTED_SCENARIOS = new Set(['bookLab', 'shiftLab', 'shiftLdp', 'shiftDoctor', 'bookDoctor', 'bookLdp', 'bookSpeciality']);
     const UNSUPPORTED_MESSAGE = 'Этот вид записи пока не поддерживается';
     const NEED_PURPOSE_MESSAGE = 'Для этого направления нужно выбрать цель визита';
+    const NEED_SPEC_PURPOSE_MESSAGE = 'Для записи к этому врачу нужно выбрать цель визита';
+    // ЕМИАС для некоторых целей визита (например, «плохое самочувствие» у
+    // терапевта) сначала просит анкету о симптомах. Это медицинские ответы,
+    // охотник их не заполняет. Перенос записи анкету не просит, поэтому
+    // быстрый путь: записаться на сайте один раз, а потом переносить раньше.
+    const PURPOSE_BLOCK_MESSAGE = 'ЕМИАС просит перед записью заполнить анкету о симптомах, сам охотник её не заполняет. '
+      + 'Запишитесь на сайте на любое свободное время, а потом выберите эту запись в охотнике: перенос анкету не просит, и охотник поищет время раньше.';
 
     // Рекурсивно собираем доступные ресурсы (кабинеты/врачей) из ответа ЕМИАС.
     // Ветки notAvailable* пропускаем — это места, где приёма нет; собственные
@@ -650,14 +795,15 @@
       const out = [];
       for (const day of (payload && payload.scheduleOfDay) || [])
         for (const sb of day.scheduleBySlot || [])
-          if (!sb.complexResourceId || sb.complexResourceId === crId)
+          // Номер кабинета ЕМИАС отдаёт то числом, то строкой: сравниваем как строки.
+          if (sb.complexResourceId == null || sb.complexResourceId === '' || String(sb.complexResourceId) === String(crId))
             for (const sl of sb.slot || []) out.push(sl);
       return out.sort((a, b) => toMs(a.startTime) - toMs(b.startTime));
     }
 
     // bookLab, bookDoctor и bookLdp — сценарии новой записи; остальные — переносы
     // существующих записей и требуют appointmentId в каждом запросе к ЕМИАС.
-    const isShift = (t) => !['bookLab', 'bookDoctor', 'bookLdp'].includes(t.scenario);
+    const isShift = (t) => !['bookLab', 'bookDoctor', 'bookLdp', 'bookSpeciality'].includes(t.scenario);
     const isReferralBooking = (t) => t.scenario === 'bookDoctor' || t.scenario === 'bookLdp';
 
     // Период поиска: не раньше сегодняшнего дня (и не раньше dateFrom цели).
@@ -677,7 +823,87 @@
       return { dateFrom, dateTo: last < dateFrom ? dateFrom : last };
     };
 
+    // Коды специальностей, по которым ищем запись без направления: у цели
+    // визита бывает свой список допустимых специальностей группы.
+    function specialityCodes(t) {
+      const codes = ((t.source && t.source.codes) || []).map(String);
+      const allowed = (t.purpose && Array.isArray(t.purpose.allowed) ? t.purpose.allowed : []).map(String);
+      return allowed.length ? codes.filter((c) => allowed.includes(c)) : codes;
+    }
+
+    // Врачи из ответа getDoctorsInfo для записи без направления. Пропускаем
+    // тех, к кому сейчас нельзя записаться, к кому нужно направление, и
+    // телемедицину. receptionTypeId (первичный приём в поликлинике) нужен
+    // самой записи, lpuId и код специальности — проверке перед записью.
+    function specialityResources(payload, codes, stats) {
+      const out = [];
+      const seen = new Set();
+      const st = stats || {};
+      const clinics = payload && Array.isArray(payload.doctorsInfo) ? payload.doctorsInfo
+        : [{ availableResources: payload && payload.availableResources }];
+      // Врачи, к которым самозапись закрыта, приходят отдельными списками
+      // notAvailable… (у психолога, например, только они). В поиск их не
+      // берём, но считаем, чтобы разбор не говорил «врачей: 0».
+      const countClosed = (node) => {
+        for (const [k, v] of Object.entries(node || {})) if (/^notAvailable/i.test(k) && Array.isArray(v)) st.closed = (st.closed || 0) + v.length;
+      };
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) countClosed(payload);
+      for (const c of clinics) {
+        if (c !== payload) countClosed(c);
+        for (const r of (c && Array.isArray(c.availableResources) ? c.availableResources : [])) {
+          if (!r || r.id == null || seen.has(String(r.id))) continue;
+          st.total = (st.total || 0) + 1;
+          if (!Array.isArray(r.complexResource) || !r.complexResource.length) { st.noRooms = (st.noRooms || 0) + 1; continue; }
+          if (r.availableByReferral === true) { st.byReferral = (st.byReferral || 0) + 1; continue; }
+          if (r.isTmk === true) { st.online = (st.online || 0) + 1; continue; }
+          if (r.available === false || r.notAvailable === true) { st.unavailable = (st.unavailable || 0) + 1; continue; }
+          // Врачей по специальности ЕМИАС уже отобрал по specialityId из запроса.
+          // У самого врача код специальности свой, личный: у группы «Участковый
+          // врач» код 200, а у терапевта 602, у врача общей практики 69
+          // (живая проверка 30.11). Поэтому по нему не отсеиваем, а запоминаем:
+          // он нужен проверке перед записью и сверке записи в списке.
+          const code = r.arSpecialityId != null ? r.arSpecialityId : (r.mainDoctor && r.mainDoctor.specialityId);
+          seen.add(String(r.id));
+          const rt = (Array.isArray(r.receptionType) ? r.receptionType : [])
+            .find((x) => x && String(x.primary) === '1' && String(x.home) === '0');
+          const md = r.mainDoctor || {};
+          out.push({
+            ...r,
+            name: r.name || [md.lastName, md.firstName, md.secondName].filter(Boolean).join(' '),
+            specialityCode: code != null ? String(code) : null,
+            lpuId: r.lpuId || (c && c.lpuId) || null,
+            receptionTypeId: rt && rt.code != null ? rt.code : null,
+          });
+        }
+      }
+      return out;
+    }
+
+    const checkBody = (t, cand) => ({
+      // Сайт отправляет код врача числом: так же и мы.
+      inquiryPurposeId: t.purpose.inquiryPurposeId,
+      specialityId: /^\d+$/.test(String(cand.code)) ? Number(cand.code) : cand.code, lpuId: cand.lpuId,
+    });
+
+    // Холостой прогон: для записи без направления заранее спрашиваем ЕМИАС,
+    // пустит ли он без анкеты, чтобы не обещать «записал бы», когда записать
+    // всё равно не получится. Сама проверка ничего не бронирует.
+    async function precheck(t, cand) {
+      if (t.scenario !== 'bookSpeciality' || !cand || !t.purpose) return null;
+      const check = await api.post('v6/chatBot/check', checkBody(t, cand));
+      const rules = check.ok && check.json && check.json.payload;
+      if (rules && typeof rules === 'object' && !Array.isArray(rules) && rules.inquiryPurposeBlock) {
+        return { blocked: true, message: PURPOSE_BLOCK_MESSAGE };
+      }
+      return null;
+    }
+
     async function listResources(t, p) {
+      if (t.scenario === 'bookSpeciality') {
+        const body = { specialityId: specialityCodes(t), inquiryPurposeId: t.purpose.inquiryPurposeId, purposeReceptionForm: 'personal' };
+        if (t.purpose.lpuTypeIds && t.purpose.lpuTypeIds.length) body.lpuTypeId = t.purpose.lpuTypeIds;
+        return api.post('v5/saOrchestrator/getDoctorsInfo', body);
+      }
       if (t.scenario === 'bookLab' || t.scenario === 'shiftLab') {
         // Пока у пациента есть активная запись на это же лабораторное исследование,
         // ЕМИАС отклоняет поиск слотов для НОВОЙ записи — нужен режим переноса
@@ -705,6 +931,12 @@
       if (t.scenario === 'bookDoctor' && t.source.needPurpose && !t.purpose) {
         return { candidates: [], rejected: [], notes: [NEED_PURPOSE_MESSAGE], action: null };
       }
+      if (t.scenario === 'bookSpeciality' && !(t.purpose && t.purpose.inquiryPurposeId)) {
+        return { candidates: [], rejected: [], notes: [NEED_SPEC_PURPOSE_MESSAGE], action: null };
+      }
+      if (t.scenario === 'bookSpeciality' && !specialityCodes(t).length) {
+        return { candidates: [], rejected: [], notes: ['С этой целью визита к этому врачу записаться нельзя, выберите другую'], action: null };
+      }
       const p = period(t, ctx.now);
       const notes = [];
       let action = null;
@@ -714,15 +946,41 @@
           candidates: [], rejected: [],
           notes: [res.explained ? res.explained.message : 'ЕМИАС не отдал список кабинетов'],
           action: (res.explained && res.explained.action) || null,
+          paused: !!(res.explained && res.explained.action === 'wait'),
         };
       }
-      let resources = collectResources(res.json && res.json.payload);
+      // Для записи без направления считаем, что и почему отсеяно: если окошек
+      // не нашлось, холостой прогон покажет это человеку (и нам при отладке).
+      const stats = { crChecked: 0, slotsSeen: 0 };
+      let resources = t.scenario === 'bookSpeciality'
+        ? specialityResources(res.json && res.json.payload, specialityCodes(t), stats)
+        : collectResources(res.json && res.json.payload);
+      // Личные коды специальности найденных врачей нужны раннеру, чтобы узнать
+      // уже существующую запись к такому врачу (см. existingAppointment).
+      if (t.scenario === 'bookSpeciality') {
+        const ids = resources.map((r) => r.specialityCode).filter(Boolean);
+        t.source = { ...t.source, doctorSpecialityIds: [...new Set([...(t.source.doctorSpecialityIds || []), ...ids])] };
+      }
+      const explainEmpty = () => {
+        if (t.scenario !== 'bookSpeciality') return null;
+        const why = [];
+        if (stats.byReferral) why.push(`только по направлению: ${stats.byReferral}`);
+        if (stats.online) why.push(`только онлайн: ${stats.online}`);
+        if (stats.unavailable) why.push(`запись закрыта: ${stats.unavailable}`);
+        if (stats.noRooms) why.push(`без кабинетов: ${stats.noRooms}`);
+        if (stats.closed) why.push(`самозапись закрыта: ${stats.closed}`);
+        return `ЕМИАС показал врачей: ${(stats.total || 0) + (stats.closed || 0)}` + (why.length ? `, отсеяно: ${why.join('; ')}` : '')
+          + `. Кабинетов проверено: ${stats.crChecked}, окошек в их расписании: ${stats.slotsSeen}`;
+      };
       // Направление к конкретному врачу (availableResourceId уже известен из
       // getAssignmentsReferralsInfo) — не предлагаем записаться к другому врачу.
       if (t.scenario === 'bookDoctor' && t.source.availableResourceId) {
         resources = resources.filter((r) => String(r.id) === String(t.source.availableResourceId));
       }
-      if (!resources.length) return { candidates: [], rejected: [], notes: ['Свободных окошек сейчас нет'], action: null };
+      if (!resources.length) {
+        const why = explainEmpty();
+        return { candidates: [], rejected: [], notes: ['Свободных окошек сейчас нет', ...(why ? [why] : [])], action: null };
+      }
       // Фильтр по фамилии врача (идея и первая версия — userspoon, PR в его
       // форке). ЕМИАС отдаёт ФИО как «Петров П.П.», поэтому сравниваем
       // подстрокой, с тем же синтаксисом «+иванова +петров -сидоров», что у
@@ -740,6 +998,15 @@
       let rejected = [];
       let addressMismatch = 0;
       let addressUnknown = 0;
+      // Адреса отсеянных кабинетов: холостой прогон их называет, чтобы человек
+      // своими глазами видел, что отсеяно именно чужое здание.
+      const skippedAddresses = new Set();
+      const addressWarnings = [];
+      // В холостом прогоне (ctx.verifyAddresses) расписание запрашиваем у
+      // всех кабинетов и сверяем: если адрес в списке врачей фильтр не
+      // прошёл, а адрес в расписании прошёл, отсечение по списку было бы
+      // ошибкой. Такой кабинет не отсекаем и предупреждаем.
+      const verify = !!ctx.verifyAddresses;
       // C2: без этой проверки цикл продолжал бы слать getAvailableResourceScheduleInfo
       // по всем оставшимся кабинетам/врачам даже после того, как ЕМИАС уже ответил 429 —
       // от одной цели с десятками ресурсов в один тик могло уйти десятки запросов подряд.
@@ -750,6 +1017,13 @@
       for (const r of resources) {
         for (const cr of r.complexResource) {
           if (ctx.now < api.backoffUntil()) { pausedByBackoff = true; break resourceLoop; }
+          // Адрес кабинета обычно есть уже в списке врачей. Если он не подходит
+          // под фильтр, расписание этого кабинета не запрашиваем: лишний
+          // запрос к ЕМИАС на каждой проверке ни к чему. Адрес из расписания
+          // ниже всё равно сверяется ещё раз.
+          const listAddress = (cr.room && cr.room.defaultAddress) || '';
+          const listMismatch = !!(t.addressContains && listAddress && !filters.addressMatches(listAddress, t.addressContains));
+          if (listMismatch && !verify) { addressMismatch++; skippedAddresses.add(listAddress); continue; }
           const body = { availableResourceId: r.id, complexResourceId: cr.id, period: p };
           if (isShift(t)) body.appointmentId = t.source.appointmentId;
           // Перенос исследования иногда требует ещё и referralId — если он есть у цели, передаём сразу.
@@ -758,18 +1032,26 @@
             body.referralId = t.source.referralId;
             if (t.purpose && t.purpose.inquiryPurposeId) body.inquiryPurposeId = t.purpose.inquiryPurposeId;
           }
+          if (t.scenario === 'bookSpeciality') body.inquiryPurposeId = t.purpose.inquiryPurposeId;
           const s = await api.post('v4/saOrchestrator/getAvailableResourceScheduleInfo', body);
           if (!s.ok) {
             notes.push(s.explained ? s.explained.message : 'расписание недоступно');
             action = (s.explained && s.explained.action) || action;
             continue;
           }
-          const address = scheduleAddress(s.json.payload, cr.id);
+          stats.crChecked++;
+          // Адрес — из расписания, а если его там нет, из списка врачей для того
+          // же кабинета (тот же cr.id, чужой адрес сюда не попадёт).
+          const address = scheduleAddress(s.json.payload, cr.id) || (cr.room && cr.room.defaultAddress) || '';
           if (!address) { addressUnknown++; continue; }
           // Фильтр адреса с несколькими ключами («+знамя труда -шишкин», см.
           // filters.addressMatches) — на месте прежнего одиночного includes().
-          if (t.addressContains && !filters.addressMatches(address, t.addressContains)) { addressMismatch++; continue; }
+          if (t.addressContains && !filters.addressMatches(address, t.addressContains)) { addressMismatch++; skippedAddresses.add(address); continue; }
+          if (listMismatch) {
+            addressWarnings.push(`Адрес кабинета в списке врачей («${listAddress}») не совпал с адресом в расписании («${address}»). Этот кабинет при поиске мог бы отсеяться по ошибке, сообщите разработчику`);
+          }
           const slots = scheduleSlots(s.json.payload, cr.id);
+          stats.slotsSeen += slots.length;
           const picked = filters.pickSlots({
             slots,
             target: { ...t, selfId: t.source.appointmentId || null },
@@ -779,15 +1061,27 @@
           // строки в notes человек видел бы пустой список без объяснения причины.
           if (picked.skipped) notes.push(picked.skipped);
           rejected = rejected.concat(picked.rejected.map((x) => ({ ...x, address })));
-          for (const slot of picked.ok) candidates.push({ slot, address, resourceId: r.id, complexResourceId: cr.id, name: r.name });
+          for (const slot of picked.ok) {
+            const cand = { slot, address, resourceId: r.id, complexResourceId: cr.id, name: r.name };
+            if (t.scenario === 'bookSpeciality') Object.assign(cand, { code: r.specialityCode, lpuId: r.lpuId, receptionTypeId: r.receptionTypeId });
+            candidates.push(cand);
+          }
         }
       }
-      const compare = filters.slotComparator(t);
+      const compare = filters.slotComparator(filters.effectiveTarget ? filters.effectiveTarget(t, ctx.appointments) : t);
       candidates.sort((a, b) => compare(a.slot, b.slot));
-      if (addressUnknown) notes.push(`Пропущено кабинетов без адреса: ${addressUnknown}`);
-      if (addressMismatch) notes.push(`Пропущено кабинетов по другому адресу: ${addressMismatch}`);
+      // Пояснения про отсеянные по адресу кабинеты нужны в холостом прогоне,
+      // а в журнале во время поиска повторялись бы на каждой проверке: это
+      // обычная работа фильтра, а не событие. Поэтому отдельно, в info.
+      const info = [];
+      if (addressUnknown) info.push(`Пропущено кабинетов без адреса: ${addressUnknown}`);
+      if (addressMismatch) info.push(`Пропущено кабинетов по другому адресу: ${addressMismatch} (${[...skippedAddresses].join('; ')})`);
       if (pausedByBackoff) notes.push('ЕМИАС попросил паузу, остальное проверю в следующий раз');
-      return { candidates, rejected, notes, action };
+      // Разбор «почему нет окошек» не нужен, если ЕМИАС попросил паузу раньше,
+      // чем охотник успел посмотреть хоть один кабинет: тогда это «не проверил».
+      const pausedEarly = pausedByBackoff && !stats.crChecked;
+      if (!candidates.length && !pausedEarly) { const why = explainEmpty(); if (why) notes.push(why); }
+      return { candidates, rejected, notes, info, addressWarnings, action, paused: pausedEarly };
     }
 
     // Проверяем, что найденная в списке запись — действительно та, что мы только что
@@ -815,6 +1109,13 @@
       if (t.scenario === 'bookLdp') {
         if (beforeIds.has(appt.id)) return false;
         return !!appt.toLdp && Number(appt.toLdp.ldpTypeId) === Number(t.source.ldpTypeId);
+      }
+      if (t.scenario === 'bookSpeciality') {
+        if (beforeIds.has(appt.id)) return false;
+        const code = appt.toDoctor && appt.toDoctor.specialityId;
+        const known = [cand.code, ...((t.source && t.source.codes) || []), ...((t.source && t.source.doctorSpecialityIds) || [])]
+          .filter((c) => c != null).map(String);
+        return !!appt.toDoctor && (code == null || known.includes(String(code)));
       }
       // Перенос: ЕМИАС выдаёт перенесённой записи новый id (проверено на живом
       // сайте — и для крови, и для приёма врача). Поэтому своя запись — либо с
@@ -878,6 +1179,26 @@
           res = await post('v4/saOrchestrator/createAppointment', { ...base, referralId: t.source.referralId });
           break;
         }
+        case 'bookSpeciality': {
+          // Перед записью сайт спрашивает chatBot/check: не нужен ли опрос и
+          // какую жалобу (complaintId) приложить к записи.
+          const check = await post('v6/chatBot/check', checkBody(t, cand));
+          if (check.cancelled) return { ok: false, verified: false, cancelled: true };
+          const rules = check.ok && check.json && check.json.payload;
+          if (!rules || typeof rules !== 'object' || Array.isArray(rules)) {
+            return {
+              ok: false, verified: false,
+              message: (check.explained && check.explained.message) || 'ЕМИАС не подтвердил условия записи',
+              action: (check.explained && check.explained.action) || null,
+            };
+          }
+          if (rules.inquiryPurposeBlock) return { ok: false, verified: false, message: PURPOSE_BLOCK_MESSAGE, action: 'stopTarget' };
+          const body = { ...base, inquiryPurposeId: t.purpose.inquiryPurposeId, inquiryPurposeCode: t.purpose.inquiryPurposeCode };
+          if (cand.receptionTypeId != null) body.receptionTypeId = cand.receptionTypeId;
+          if (rules.complaint && rules.complaint.id != null) body.complaintId = rules.complaint.id;
+          res = await post('v4/saOrchestrator/createAppointment', body);
+          break;
+        }
         case 'shiftLab':
         case 'shiftLdp':
         case 'shiftDoctor': {
@@ -930,7 +1251,7 @@
       return { ok: true, verified: true, message: 'Готово', newAppointment: verify.found, action: null };
     }
 
-    return { search, act };
+    return { search, act, precheck };
   }
 
   const api = { createTargets };
@@ -976,7 +1297,13 @@
     }));
   }
 
-  function createRunner({ targets, api, session, timer, now, emit, config, filters }) {
+  function createRunner({ targets, api, session, timer, now, emit, config, filters, currentPerson }) {
+    // Цель помнит, для кого она настроена (personKey; null — для вошедшего
+    // человека). Если охотник сейчас переключён на другого, по такой цели не
+    // ищем и тем более не записываем: запись ушла бы на чужой полис.
+    const personOk = (t) => (t.personKey || null) === (currentPerson ? currentPerson() : null);
+    const NO_SLOTS = 'окошек на нужное время и место пока нет';
+    const PERSON_MISMATCH = 'Поиск настроен для другого человека из аккаунта. Откройте «Настроить охотника» и выберите, для кого искать';
     // running снова станет true при перезапуске, но старые запросы всё ещё
     // могут ждать ответа. Номер запуска не даёт им продолжить новую охоту.
     let runId = 0;
@@ -996,6 +1323,16 @@
       pending: {},
       verifyFailedKey: {},
       leadershipHandlers: [],
+      // Счётчик изменений записей человека, которые сделал или заметил сам
+      // поиск: записал, перенёс, перевёл цель в перенос уже существующей
+      // записи. Нужен «изменить условия на ходу»: если, пока человек правил
+      // условия, поиск что-то записал, новые условия собраны по устаревшим
+      // данным и молча их применять нельзя.
+      changeSeq: 0,
+      lastPreview: null,
+      // Итог последней проверки по каждой цели («окошек пока нет» и т. п.):
+      // его показывает панель, а в журнал он пишется, только когда меняется.
+      lastResult: {},
     };
 
     const log = (msg) => emit('log', { at: now(), msg });
@@ -1008,6 +1345,7 @@
       state.byId = {};
       state.pending = {};
       state.verifyFailedKey = {};
+      state.lastResult = {};
       for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
       // Смена целей обнуляет подтверждение холостого прогона — иначе можно
       // было бы подтвердить одни цели, а незаметно подставить другие.
@@ -1031,6 +1369,14 @@
       if (t.scenario === 'bookLab') {
         return appts.find((a) => a.toBM && Number(a.toBM.id) === Number(s.samplingTypeId) && String(a.lpuId) === String(s.moId)) || null;
       }
+      // Без направления: запись к врачу той же специальности. Повторно к
+      // такому врачу ЕМИАС не записывает, поэтому её можно только переносить.
+      if (t.scenario === 'bookSpeciality') {
+        // Код группы (s.codes) и личные коды врачей, которых охотник уже видел
+        // в поиске (s.doctorSpecialityIds): в записи стоит личный код врача.
+        const codes = [...(s.codes || []), ...(s.doctorSpecialityIds || [])].map(String);
+        return appts.find((a) => a.toDoctor && a.toDoctor.specialityId != null && codes.includes(String(a.toDoctor.specialityId))) || null;
+      }
       if (t.scenario === 'bookDoctor' || t.scenario === 'bookLdp') {
         if (s.referralId == null) return null;
         const kind = t.scenario === 'bookDoctor' ? 'toDoctor' : 'toLdp';
@@ -1045,18 +1391,22 @@
     // этой записи и дальше ищет слот раньше неё. Без этого охотник продолжал
     // искать новую запись по уже занятому направлению и получал от ЕМИАС
     // ошибку на каждой проверке. Возвращает true, если цель изменилась.
-    function adoptExisting(t, appts) {
+    // byId и quiet нужны пробной проверке новых условий во время поиска
+    // (preview): она работает на своей копии целей и ничего не сообщает
+    // наружу, иначе обвязка сохранила бы изменения не той цели.
+    function adoptExisting(t, appts, byId = state.byId, quiet = false) {
       const a = existingAppointment(t, appts);
       if (!a || !a.startTime) return false;
       const when = a.startTime.slice(0, 16).replace('T', ' ');
+      const already = t.scenario === 'bookSpeciality' ? 'к этому врачу уже есть запись' : 'по направлению уже есть запись';
       if (t.keepImproving === false) {
-        const message = `по направлению уже есть запись на ${when}`;
-        state.byId[t.id] = { state: 'done', note: message };
-        emit('targetDone', { targetId: t.id, title: t.title, message });
+        const message = `${already} на ${when}`;
+        byId[t.id] = { state: 'done', note: message };
+        if (!quiet) emit('targetDone', { targetId: t.id, title: t.title, message });
         return true;
       }
       t.current = a.startTime + '+03:00';
-      if (t.scenario === 'bookDoctor') {
+      if (t.scenario === 'bookDoctor' || t.scenario === 'bookSpeciality') {
         t.source = {
           ...t.source, appointmentId: a.id, lpuId: a.lpuId || t.source.lpuId,
           specialityName: (a.toDoctor && a.toDoctor.specialityName) || t.title,
@@ -1069,7 +1419,9 @@
         t.source = { ...t.source, appointmentId: a.id, moId: a.lpuId || t.source.moId };
         t.scenario = 'shiftLab';
       }
-      log(`${t.title}: по направлению уже есть запись на ${when}, ищу время раньше и перенесу`);
+      if (quiet) return true;
+      state.changeSeq++;
+      log(`${t.title}: ${already} на ${when}, ищу время раньше и перенесу`);
       // Обвязка сохраняет цели отдельно (см. C1 в finish()), поэтому новые
       // current/source/scenario отдаём событием, как и после своей записи.
       emit('targetUpdated', { targetId: t.id, title: t.title, current: t.current, source: t.source, scenario: t.scenario });
@@ -1105,18 +1457,25 @@
       return w;
     }
 
-    async function dryRun() {
+    // Отчёт холостого прогона по списку целей list. byId и quiet — как у
+    // adoptExisting: обычный прогон работает с целями раннера, пробный
+    // (preview) — с копией.
+    async function buildReport(list, byId, quiet) {
       const appts = await appointments();
       const items = [];
-      for (const t of state.list) {
-        adoptExisting(t, appts);
-        if (state.byId[t.id].state === 'done') {
-          items.push({ targetId: t.id, title: t.title, would: null, waiting: false, warnings: [], notes: [state.byId[t.id].note] });
+      for (const t of list) {
+        if (!personOk(t)) {
+          items.push({ targetId: t.id, title: t.title, would: null, waiting: true, warnings: [PERSON_MISMATCH], notes: [] });
+          continue;
+        }
+        adoptExisting(t, appts, byId, quiet);
+        if (byId[t.id].state === 'done') {
+          items.push({ targetId: t.id, title: t.title, would: null, waiting: false, warnings: [], notes: [byId[t.id].note] });
           continue;
         }
         let r;
         try {
-          r = await targets.search(t, { now: now(), appointments: appts });
+          r = await targets.search(t, { now: now(), appointments: appts, verifyAddresses: true });
         } catch (e) {
           // Холостой прогон не должен падать целиком из-за одной сбойной
           // цели — иначе человек не увидит отчёт по остальным целям и не
@@ -1127,18 +1486,94 @@
           });
           continue;
         }
+        // Запись без направления: личные коды врачей становятся известны только
+        // после поиска (см. targets.js), поэтому уже существующую запись к
+        // такому врачу ищем ещё раз сейчас, а не только перед поиском.
+        if (t.scenario === 'bookSpeciality' && adoptExisting(t, appts, byId, quiet)) {
+          if (byId[t.id].state === 'done') {
+            items.push({ targetId: t.id, title: t.title, would: null, waiting: false, warnings: [], notes: [byId[t.id].note] });
+            continue;
+          }
+          try { r = await targets.search(t, { now: now(), appointments: appts, verifyAddresses: true }); } catch (e) {
+            items.push({ targetId: t.id, title: t.title, would: null, waiting: true, warnings: ['Проверка не выполнена: ' + (e && e.message)], notes: [] });
+            continue;
+          }
+        }
         const best = r.candidates[0] || null;
+        if (best && targets.precheck) {
+          let pc = null;
+          try { pc = await targets.precheck(t, best); } catch (e) { pc = null; }
+          if (pc && pc.blocked) {
+            items.push({ targetId: t.id, title: t.title, would: null, waiting: false, blocked: true, warnings: [pc.message], notes: r.notes });
+            continue;
+          }
+        }
         items.push({
           targetId: t.id, title: t.title,
           would: best ? { ...best.slot, address: best.address } : null,
           waiting: !best,
-          warnings: buildWarnings(t, best, r, appts),
-          notes: r.notes,
+          paused: !best && !!r.paused,
+          warnings: [...(r.addressWarnings || []), ...buildWarnings(t, best, r, appts)],
+          notes: [...(r.notes || []), ...(r.info || [])],
         });
       }
-      const report = { id: hash({ list: state.list, at: now() }), items, targetsHash: gateFingerprint(state.list) };
+      return { id: hash({ list, at: now() }), items, targetsHash: gateFingerprint(list) };
+    }
+
+    async function dryRun() {
+      const report = await buildReport(state.list, state.byId, false);
       state.lastReport = report;
       return report;
+    }
+
+    // Изменить условия на ходу, шаг 1: холостой прогон по новым целям, пока
+    // поиск идёт по старым. Цели раннера, подтверждение и состояние не
+    // трогаем, событий не шлём: идущий поиск продолжается как шёл.
+    async function preview(list) {
+      const seq = state.changeSeq;
+      const copy = list.map((t) => ({ ...t }));
+      const byId = {};
+      for (const t of copy) byId[t.id] = { state: 'idle', note: '' };
+      const report = await buildReport(copy, byId, true);
+      // Отпечаток считаем по тем целям, что пришли, а не по копии: прогон мог
+      // перевести копию в перенос, а применяться будут исходные цели.
+      const out = { ...report, targetsHash: gateFingerprint(list), preview: true };
+      state.lastPreview = { report: out, list: list.map((t) => ({ ...t })), seq };
+      return out;
+    }
+
+    // Изменить условия на ходу, шаг 2: подменить цели без остановки. Только
+    // по отчёту последнего preview() и только если за это время поиск
+    // ничего не записал и не перенёс: иначе условия собраны по старым
+    // данным. Идущая проверка по старым целям прерывается (номер запуска
+    // меняется), следующая проверка уже по новым, через обычный интервал.
+    function replaceTargets(reportId) {
+      const p = state.lastPreview;
+      if (!p || p.report.id !== reportId) throw new Error('проверка новых условий устарела, проверьте их ещё раз');
+      if (!state.running) {
+        const e = new Error('поиск уже не идёт, запустите его заново');
+        e.code = 'notRunning';
+        throw e;
+      }
+      if (p.seq !== state.changeSeq) {
+        const e = new Error('пока вы меняли условия, охотник записал или перенёс запись. Проверьте условия заново');
+        e.code = 'changed';
+        throw e;
+      }
+      state.lastPreview = null;
+      runId++;
+      timer.cancel();
+      state.list = p.list.map((t) => ({ ...t }));
+      state.byId = {};
+      state.pending = {};
+      state.verifyFailedKey = {};
+      state.lastResult = {};
+      for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
+      state.confirmed = gateFingerprint(state.list);
+      state.lastReport = null;
+      log('Условия поиска изменены, поиск продолжается');
+      schedule();
+      return { ok: true, targetsHash: state.confirmed };
     }
 
     function confirmDryRun(id) {
@@ -1202,12 +1637,16 @@
     async function finish(t, cand, id) {
       const cancelled = { ok: false, verified: false, cancelled: true, message: 'поиск остановлен или изменён' };
       if (!canContinue(id)) return cancelled;
+      if (!personOk(t)) return { ok: false, verified: false, message: PERSON_MISMATCH, action: null };
       const appts = await appointments();
       if (!canContinue(id)) return cancelled;
       // Уже отправленную запись нельзя отменить остановкой таймера:
       // её результат всё равно проверяем и сообщаем человеку.
       const res = await targets.act(t, cand, { now: now(), appointments: appts, canContinue: () => canContinue(id) });
       if (res.cancelled) return cancelled;
+
+      // Запись могла измениться (в том числе «записано, но не проверено»).
+      if (res.ok) state.changeSeq++;
 
       if (res.ok && res.verified) {
         // Время записи до переноса: обвязка показывает, на сколько стало
@@ -1217,7 +1656,7 @@
         delete state.verifyFailedKey[t.id];
         if (t.keepImproving && res.newAppointment) {
           t.current = res.newAppointment.startTime + '+03:00';
-          const wasBookDoctor = t.scenario === 'bookDoctor';
+          const wasBookDoctor = t.scenario === 'bookDoctor' || t.scenario === 'bookSpeciality';
           t.source = { ...t.source, appointmentId: res.newAppointment.id, moId: res.newAppointment.lpuId || t.source.moId };
           if (wasBookDoctor) {
             // Как и bookLab → shiftLab: после первой успешной записи по направлению
@@ -1330,6 +1769,7 @@
             // цель не пропускаем, в отличие от 'done' и 'stopped'.
             if (st.state === 'done' || st.state === 'stopped') continue;
             if (state.pending[t.id]) continue; // ждём решения пользователя
+            if (!personOk(t)) { state.byId[t.id] = { ...st, note: PERSON_MISMATCH }; continue; }
 
             // Запись по направлению могла появиться во время работы (в том
             // числе руками на сайте) — тогда переходим в перенос, а не ищем
@@ -1349,6 +1789,10 @@
             if (!canContinue(id)) return;
             const r = await targets.search(t, { now: now(), appointments: appts });
             if (!canContinue(id)) return;
+            // Запись к такому врачу уже есть (узнали по личному коду врача из
+            // этого поиска): не записываем повторно. Цель либо завершилась,
+            // либо стала переносом этой записи и продолжит со следующего цикла.
+            if (t.scenario === 'bookSpeciality' && adoptExisting(t, appts)) continue;
 
             if (r.action === 'stopTarget') {
               const message = (r.notes && r.notes.join('; ')) || 'цель остановлена';
@@ -1367,9 +1811,14 @@
             }
 
             if (!r.candidates.length) {
-              if (r.notes && r.notes.length) log(`${t.title}: ${r.notes.join('; ')}`);
+              const msg = (r.notes && r.notes.length) ? r.notes.join('; ') : NO_SLOTS;
+              // Строка на каждую проверку: по ней видно, что поиск жив.
+              // Пояснения про отсеянные кабинеты (r.info) сюда не идут.
+              log(`${t.title}: ${msg}`);
+              state.lastResult[t.id] = msg;
               continue;
             }
+            delete state.lastResult[t.id];
 
             const cand = r.candidates[0];
             const key = candidateKey(cand);
@@ -1429,7 +1878,7 @@
         lastCheckAt: state.lastCheckAt,
         lastOkAt: state.lastOkAt,
         sessionRefreshedAt: session.refreshedAt,
-        targets: state.list.map((t) => ({ id: t.id, title: t.title, current: t.current || null, ...state.byId[t.id] })),
+        targets: state.list.map((t) => ({ id: t.id, title: t.title, current: t.current || null, ...state.byId[t.id], lastResult: state.lastResult[t.id] || null })),
         pending: Object.keys(state.pending),
       };
     }
@@ -1446,7 +1895,7 @@
       return () => { state.leadershipHandlers = state.leadershipHandlers.filter((f) => f !== fn); };
     }
 
-    return { setTargets, dryRun, confirmDryRun, start, stop, tick, answer, status, onLeadership };
+    return { setTargets, dryRun, preview, replaceTargets, confirmDryRun, start, stop, tick, answer, status, onLeadership };
   }
 
   const api = { createRunner };
@@ -1597,7 +2046,12 @@
     const sharedTimer = channel ? createSharedTimer(timer, now) : null;
     // filters нужен раннеру для страховочного предупреждения «адрес не подошёл
     // под фильтр» с теми же правилами мульти-фильтра, что и в targets.search().
-    const runner = M.createRunner({ targets, api, session, timer: sharedTimer ? sharedTimer.tick : timer, now, emit, config: safeConfig, filters });
+    // Для кого ищем: null — сам вошедший человек, иначе ключ другого человека
+    // из аккаунта (последние 4 цифры полиса и дата рождения, см. usePerson).
+    let currentPerson = null;
+    let baseIdentity = null;
+    const runner = M.createRunner({ targets, api, session, timer: sharedTimer ? sharedTimer.tick : timer, now, emit, config: safeConfig, filters,
+      currentPerson: () => currentPerson });
 
     // «Одна активная вкладка». Идентификатор экземпляра — по умолчанию
     // случайный (можно задать явно через instanceId — понадобилось тестам,
@@ -1716,7 +2170,63 @@
         throw new IdentityError('не удалось определить полис и дату рождения. Откройте раздел «Записи» на сайте и попробуйте снова');
       }
       session.setIdentity(id);
+      // init() всегда возвращает охотника к тому, кто вошёл на сайт; другого
+      // человека обвязка выбирает заново через usePerson().
+      baseIdentity = { oms: id.oms, birth: id.birth };
+      currentPerson = null;
       return { ok: true };
+    }
+
+    /* ---- для кого ищем: люди, прикреплённые к аккаунту ----
+       ЕМИАС отдаёт в v2/policy/list все полисы аккаунта (свой, детей и т. п.)
+       с датами рождения, а искать и записывать по ним можно тем же входом:
+       полис и дата рождения уходят в теле каждого запроса. Идею и первую
+       версию предложил userspoon (PR #17). Чтобы в настройках не лежал
+       полный номер чужого полиса, человека запоминаем по последним 4 цифрам
+       и дате рождения, а полный номер каждый раз берём из ответа ЕМИАС. */
+    const personKey = (oms, birth) => String(oms).slice(-4) + '|' + String(birth).slice(0, 10);
+    const personLabel = (oms, birth) => `полис …${String(oms).slice(-4)} · ${String(birth).slice(0, 10).split('-').reverse().join('.')}`;
+
+    async function accountPolicies() {
+      const r = await api.get('v2/policy/list');
+      if (!r.ok || !r.json) throw new Error((r.explained && r.explained.message) || 'ЕМИАС не отдал список полисов');
+      const list = (r.json.payload && r.json.payload.policies) || [];
+      return list
+        .map((p) => ({ oms: p && p.omsNumber != null ? String(p.omsNumber) : '', birth: String((p && p.birthDate) || '').slice(0, 10) }))
+        .filter((p) => p.oms && /^\d{4}-\d{2}-\d{2}$/.test(p.birth));
+    }
+
+    async function listPeople() {
+      const own = baseIdentity && baseIdentity.oms;
+      const out = [];
+      for (const p of await accountPolicies()) {
+        const key = personKey(p.oms, p.birth);
+        if (out.some((x) => x.key === key)) continue;
+        out.push({ key, self: p.oms === own, label: personLabel(p.oms, p.birth) });
+      }
+      // Себя ставим первым: «вы» — привычная точка отсчёта.
+      return out.sort((a, b) => (b.self ? 1 : 0) - (a.self ? 1 : 0));
+    }
+
+    // key null (или ключ самого вошедшего) — искать для себя.
+    async function usePerson(key) {
+      if (!baseIdentity) throw new Error('сначала нужен вход в ЕМИАС');
+      if (!key || key === personKey(baseIdentity.oms, baseIdentity.birth)) {
+        session.setIdentity(baseIdentity);
+        currentPerson = null;
+        return { self: true };
+      }
+      // Один и тот же полис ЕМИАС может прислать дважды — это не повод путаться.
+      const found = [...new Map((await accountPolicies())
+        .filter((p) => personKey(p.oms, p.birth) === key).map((p) => [p.oms, p])).values()];
+      if (found.length !== 1) {
+        throw new Error(found.length
+          ? 'В аккаунте несколько полисов с такими цифрами и датой рождения. Выберите, для кого искать, заново'
+          : 'Человека, для которого шёл поиск, больше нет в аккаунте ЕМИАС. Выберите, для кого искать, заново');
+      }
+      session.setIdentity({ oms: found[0].oms, birth: found[0].birth });
+      currentPerson = key;
+      return { self: false, label: personLabel(found[0].oms, found[0].birth) };
     }
 
     // Список целей нормализуем перед передачей раннеру: keepImproving по
@@ -1731,8 +2241,17 @@
     return {
       init,
       discover: () => discover.list(),
+      // Запись к врачу без направления: список специальностей и цели визита.
+      specialities: () => discover.specialities(),
+      specialityPurposes: (option) => discover.purposes(option),
+      listPeople: () => listPeople(),
+      usePerson: (key) => usePerson(key),
+      currentPerson: () => currentPerson,
       setTargets: (list) => runner.setTargets(list.map(normalizeTarget)),
       dryRun: () => runner.dryRun(),
+      // Изменить условия, не останавливая поиск: см. preview/replaceTargets в core/runner.js.
+      previewTargets: (list) => runner.preview(list.map(normalizeTarget)),
+      replaceTargets: (reportId) => runner.replaceTargets(reportId),
       confirmDryRun: (id) => runner.confirmDryRun(id),
       start: async () => {
         // Гейт холостого прогона проверяем ПЕРВЫМ: если runner.start() бросит
@@ -1843,14 +2362,28 @@
         // должно неожиданно «уезжать». «Искать ещё раньше» — явный выбор.
         keepImproving: option.scenario !== 'bookReferral' && form.afterBooking === 'improve',
         mode: form.mode === 'confirm' ? 'confirm' : 'auto',
-        purpose: (option.source && option.source.needPurpose) ? (() => {
-          const chosen = INQUIRY_PURPOSES[form.purpose === 'documents' ? 'documents' : 'unwell'];
-          return { inquiryPurposeId: chosen.inquiryPurposeId, inquiryPurposeCode: chosen.inquiryPurposeCode };
-        })() : null,
+        purpose: option.scenario === 'bookSpeciality' ? specialityPurpose(option, form)
+          : (option.source && option.source.needPurpose) ? (() => {
+            const chosen = INQUIRY_PURPOSES[form.purpose === 'documents' ? 'documents' : 'unwell'];
+            return { inquiryPurposeId: chosen.inquiryPurposeId, inquiryPurposeCode: chosen.inquiryPurposeCode };
+          })() : null,
+      };
+    }
+
+    // Цель визита для записи без направления: из списка, который мастер
+    // получил от ЕМИАС (option.purposes), по умолчанию первая.
+    function specialityPurpose(option, form) {
+      const list = Array.isArray(option.purposes) ? option.purposes : [];
+      const chosen = list.find((p) => String(p.inquiryPurposeId) === String(form.specPurposeId)) || list[0];
+      if (!chosen) return null;
+      return {
+        inquiryPurposeId: chosen.inquiryPurposeId, inquiryPurposeCode: chosen.inquiryPurposeCode, title: chosen.title,
+        allowed: chosen.allowed || [], lpuTypeIds: chosen.lpuTypeIds || [],
       };
     }
 
     function purposeTitle(purpose) {
+      if (purpose.title) return purpose.title;
       const found = Object.values(INQUIRY_PURPOSES).find((p) => p.inquiryPurposeId === purpose.inquiryPurposeId);
       return found ? found.title : 'выбрана';
     }
@@ -1858,7 +2391,10 @@
     function describeTarget(t) {
       const parts = [];
       if (t.near) parts.push(`подгоняю ближе к ${human(t.near.start)}–${String(t.near.end).slice(11, 16)}`);
-      else if (t.onlyDay && t.anyTime) parts.push(`любое время ${dayHuman(t.onlyDay)}`);
+      // «Любое время» здесь значило «даже позже текущей записи» и спорило с
+      // ограничением по времени ниже («любое время 4 декабря, время после
+      // 13:00»). День называем отдельно, «любое время» — только без часов.
+      else if (t.onlyDay && t.anyTime) parts.push(t.timeFrom || t.timeTo ? dayHuman(t.onlyDay) : `${dayHuman(t.onlyDay)}, любое время`);
       else if (t.onlyDay && t.current) parts.push(`${dayHuman(t.onlyDay)}, раньше ${human(t.current)}`);
       else if (t.anyTime && t.current) parts.push('перенесу в выбранные даты');
       else if (t.onlyDay) parts.push(`только ${dayHuman(t.onlyDay)}`);
@@ -1894,6 +2430,7 @@
       // bookDoctor и bookLdp — запись по направлению без текущей записи, для неё
       // отдельная формулировка «Запишу к <специальность> / на <исследование> по
       // направлению до <дата>» вместо общего «<title>: …» — дата уже учтена в head.
+      if (t.scenario === 'bookSpeciality') return `Запишу к врачу «${t.title}» без направления, ${parts.join(', ')}`;
       if (byReferral) {
         const last = t.dateTo || t.deadline || null;
         const head = `Запишу ${t.scenario === 'bookLdp' ? 'на' : 'к'} ${t.title} по направлению` + (last ? ` до ${dayHuman(last)}` : '');
@@ -1904,9 +2441,13 @@
     }
 
     function describeDryRunItem(item) {
-      const head = item.waiting
-        ? `${item.title}: подходящих окошек пока нет, жду`
-        : `${item.title}: записал бы на ${human(item.would.startTime)} · ${item.would.address}`;
+      let head;
+      if (item.blocked) head = `${item.title}: сам охотник записать не сможет`;
+      else if (item.paused) head = `${item.title}: не успел проверить, ЕМИАС попросил паузу. Проверю на следующем цикле`;
+      else if (item.waiting) head = `${item.title}: подходящих окошек пока нет, жду`;
+      else if (item.would) head = `${item.title}: записал бы на ${human(item.would.startTime)} · ${item.would.address}`;
+      // Цель уже выполнена (например, запись к этому врачу уже есть): причина в заметке.
+      else head = `${item.title}: искать не нужно`;
       const warn = (item.warnings || []).map((w) => `\n  ⚠ ${w}`).join('');
       const notes = (item.notes || []).map((n) => `\n  · ${n}`).join('');
       return head + warn + notes;
@@ -2022,6 +2563,65 @@
       return [any.join(' или '), none.length ? 'кроме ' + none.join(', ') : ''].filter(Boolean).join(', ');
     }
 
+    // Строка фильтра ядра → теги мастера (обратное к tagsToFilter). Старая
+    // строка без кавычек — один тег «подходят».
+    function filterToTags(s) {
+      const str = String(s || '').trim();
+      if (!str) return { any: [], none: [] };
+      if (!str.includes('"')) return { any: [str], none: [] };
+      const any = [];
+      const none = [];
+      for (const part of str.split(';')) {
+        const m = part.trim().match(/^([+-]?)"(.*)"$/);
+        if (m) (m[1] === '-' ? none : any).push(m[2]);
+      }
+      return { any, none };
+    }
+
+    // Обратное к buildTarget: форма шага 2 по уже собранной цели. Нужна,
+    // чтобы «Изменить условия» открывал прежние условия, даже если мастер
+    // их не сохранил (поиск запускала версия до 0.1.8-test.7). defaults —
+    // форма по умолчанию из мастера. Что не удалось восстановить точно,
+    // обвязка узнаёт сравнением describeTarget до и после.
+    function formFromTarget(target, option, defaults) {
+      const t = target || {};
+      const f = { ...(defaults || {}), open: null };
+      const tf = t.timeFrom || '';
+      const tt = t.timeTo || '';
+      if (t.onlyDay && t.anyTime) {
+        Object.assign(f, { whenPreset: 'custom', dateFrom: t.onlyDay, dateTo: t.onlyDay, timeFrom: tf, timeTo: tt });
+      } else if (t.onlyDay && t.current) {
+        f.whenPreset = 'sameDay';
+      } else if (t.dateFrom || t.dateTo) {
+        Object.assign(f, { whenPreset: 'custom', dateFrom: t.dateFrom || '', dateTo: t.dateTo || '', timeFrom: tf, timeTo: tt });
+      } else if (!tf && tt === '12:00') f.whenPreset = 'morning';
+      else if (tf === '18:00' && !tt) f.whenPreset = 'evening';
+      else if (tf === '18:00' && tt === '09:00') f.whenPreset = 'work';
+      else if (tf || tt) Object.assign(f, { whenPreset: 'custom', dateFrom: '', dateTo: '', timeFrom: tf, timeTo: tt });
+      else f.whenPreset = 'asap';
+
+      if (!t.addressContains) f.where = 'any';
+      else if (option && option.address && t.addressContains === stripCampus(option.address)) f.where = 'sameCampus';
+      else {
+        const tags = filterToTags(t.addressContains);
+        Object.assign(f, { where: 'list', addrAny: tags.any, addrNone: tags.none });
+      }
+      if (t.doctorContains) {
+        const tags = filterToTags(t.doctorContains);
+        Object.assign(f, { doctor: 'byName', docAny: tags.any, docNone: tags.none });
+      } else f.doctor = 'any';
+      f.mode = t.mode === 'confirm' ? 'confirm' : 'auto';
+      f.afterBooking = t.keepImproving ? 'improve' : 'stop';
+      if (t.prefer) { f.preferUntil = t.prefer.until; f.preferTimeTo = t.prefer.timeTo || ''; }
+      if (t.near) { f.nearStart = t.near.start; f.nearEnd = t.near.end; }
+      if (t.purpose && t.purpose.inquiryPurposeId != null) {
+        if (option && option.scenario === 'bookSpeciality') f.specPurposeId = t.purpose.inquiryPurposeId;
+        else if (INQUIRY_PURPOSES.documents && t.purpose.inquiryPurposeId === INQUIRY_PURPOSES.documents.inquiryPurposeId) f.purpose = 'documents';
+        else f.purpose = 'unwell';
+      }
+      return f;
+    }
+
     function normalizeForm(form) {
       const f = { ...(form || {}) };
       // Готовые варианты «когда» из мастера (фраза на шаге 2) → when и время.
@@ -2054,9 +2654,9 @@
     }
 
     return {
-      normalizeForm, cleanTag, tagsToFilter, humanFilter,
+      normalizeForm, formFromTarget, filterToTags, cleanTag, tagsToFilter, humanFilter,
       buildTarget, describeTarget, describeDryRunItem, saveConfig, loadConfig, applyBookedUpdate, human, stripCampus, KEY,
-      INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline,
+      INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline, specialityPurpose,
     };
   }
 
@@ -2083,6 +2683,11 @@
   window.__emiasSlotHunterMounted = true;
 
   const { create, createUiState } = globalThis.EmiasCore;
+  // Запись к врачу без направления пока только в тестовых сборках
+  // (версия с «-test»): перед записью к терапевту и другим врачам ЕМИАС
+  // часто просит анкету о симптомах, а охотник её не заполняет. В
+  // публичной версии этот блок скрыт, пока анкета не будет решена.
+  const SPECIALITY_BOOKING = /-test\./.test(String(globalThis.EmiasCore.VERSION || ''));
   const ui = createUiState();
   const storage = window.localStorage;
 
@@ -2092,6 +2697,11 @@
     open: false,
     step: 0,
     options: [],        // результат discover()
+    specialities: null,  // врачи без направления: core.specialities() (шаг 1)
+    people: [],          // люди в аккаунте: core.listPeople() (шаг 1)
+    personKey: null,     // для кого ищем: null — для себя, иначе ключ человека
+    personError: null,   // сохранённого человека не нашлось в аккаунте
+    specialitiesError: null, // почему список специальностей не загрузился
     selected: [],        // выбранные варианты (option) с шага 1
     forms: {},           // option.id -> форма условий с шага 2
     report: null,         // результат dryRun() для текущих целей
@@ -2099,12 +2709,22 @@
     checked: false,         // галочка «Я проверил(а)» на шаге 3
     loading: false,          // идёт discover()/dryRun()
     loadError: null,          // текст ошибки связи + что повторять
+    // Изменить условия, не останавливая поиск: мастер открыт поверх идущего
+    // поиска. Ядро не трогаем до «Применить изменения» (см. onApplyEdit).
+    editing: false,
+    prefill: null,             // что выбрать на шаге 1 при правке: { ids, forms, targets }
+    editNotRestored: [],       // при правке: цели, чьи прежние условия не восстановились точно
   };
 
   let core = null;
   let badgeState = { kind: 'init', text: '…', detail: '' };
   let panelMode = null; // 'wizard' | 'status' | 'recovery' | 'standby' | null
-  const logEvents = [];
+  // Журнал хранится и в localStorage (последние 30 строк), чтобы причину
+  // остановки можно было прочитать и после перезагрузки страницы.
+  const LOG_KEY = 'emiasSlotHunter:log';
+  const logEvents = (() => {
+    try { const saved = JSON.parse(window.localStorage.getItem(LOG_KEY)); return Array.isArray(saved) ? saved.slice(0, 40) : []; } catch (e) { return []; }
+  })();
   const pendingConfirms = {}; // targetId -> { payload, expiresAt, tickId }
   // Узлы карточек «записать не удалось» (Task 12c minor): answerConfirm их
   // выводит УЖЕ после того, как отвязал карточку от pendingConfirms, и сама
@@ -2335,6 +2955,7 @@
       .esh-badge.k-idle, .esh-badge.k-init { background: #5b6472; }
       .esh-badge.k-running, .esh-badge.k-resuming { background: #2e7dd7; }
       .esh-badge.k-booked { background: #2e9e5b; }
+      .esh-badge.k-stopped { background: #d64545; }
       .esh-badge.k-standby { background: #6b7a90; }
       .esh-badge.k-paused { background: #6b7a90; }
       .esh-badge.k-needLogin, .esh-badge.k-needIdentity, .esh-badge.k-sessionLost, .esh-badge.k-stale, .esh-badge.k-resumeError, .esh-badge.k-needDryRun { background: #d64545; }
@@ -2360,8 +2981,17 @@
       .esh-btn.primary:disabled { background: #a9c6ea; border-color: #a9c6ea; cursor: not-allowed; }
       .esh-btn.danger { background: #d64545; color: #fff; border-color: #d64545; }
       .esh-warn { color: #a33; font-size: 12px; }
+      .esh-edit-box { background: #eaf2fc; border-radius: 8px; padding: 8px 10px; margin: 0 0 10px; }
+      .esh-edit-box .esh-note { margin: 0 0 6px; }
       .esh-note { color: #666; font-size: 12px; line-height: 1.4; margin: 4px 0 8px; }
       .esh-note.esh-under { margin: 0 0 8px; }
+      .esh-spec { border-top: 1px solid #eee; padding-top: 10px; margin-top: 4px; }
+      .esh-people-box { margin-bottom: 8px; }
+      .esh-people { display: flex; flex-wrap: wrap; gap: 6px; }
+      .esh-person { border: 1px solid #cfd6e0; background: #fff; color: #333; border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+      .esh-person.on { border-color: #2e7dd7; background: #eaf2fc; color: #1d5fae; font-weight: 600; }
+      .esh-person-line { font-size: 13px; font-weight: 600; color: #1d5fae; margin: 4px 0 8px; }
+      .esh-card select.esh-select { width: 100%; padding: 6px; margin-top: 4px; font-size: 13px; border: 1px solid #ccc; border-radius: 6px; background: #fff; color: #222; }
       .esh-status-target { margin-bottom: 8px; }
       .esh-status-target p { margin: 2px 0; }
       .esh-thanks { width: 300px; max-width: calc(100vw - 32px); box-sizing: border-box; background: #eef8ee; border: 1px solid #8cc58c; border-radius: 10px; padding: 10px; margin-bottom: 8px; box-shadow: 0 2px 10px rgba(0,0,0,.2); font-size: 13px; color: #222; }
@@ -2475,7 +3105,7 @@
     if (kind === 'resumeError') { resumeIfEnabled(); return; }
     if (kind === 'standby') { openStandbyPanel(); return; }
     if (kind === 'booked') { acknowledgeBooked(); openStatusPanel(); return; }
-    if (kind === 'running' || kind === 'resuming') { openStatusPanel(); return; }
+    if (kind === 'running' || kind === 'resuming' || kind === 'stopped') { openStatusPanel(); return; }
     // needDryRun и любой прочий случай — безопаснее всего начать настройку заново.
     openWizardGuarded(1);
   }
@@ -2509,7 +3139,7 @@
   }
 
   function showPanel() { dom.panel.hidden = false; }
-  function hidePanel() { dom.panel.hidden = true; panelMode = null; wizard.open = false; }
+  function hidePanel() { dom.panel.hidden = true; panelMode = null; wizard.open = false; wizard.editing = false; }
 
   /* ==================== панель объяснения при sessionLost/stale ==================== */
   function openRecoveryPanel() { panelMode = 'recovery'; showPanel(); renderRecoveryPanel(); }
@@ -2584,6 +3214,7 @@
   function pushLog(entry) {
     logEvents.unshift(entry);
     if (logEvents.length > 40) logEvents.length = 40;
+    try { storage.setItem(LOG_KEY, JSON.stringify(logEvents.slice(0, 30))); } catch (e) { /* не обязательно */ }
     if (panelMode === 'status') renderStatusPanel();
   }
 
@@ -2623,7 +3254,14 @@
     dom.panel.appendChild(h('h3', { text: 'Что сейчас происходит' }));
     // M-1: время берём из lastCheckAt — его ставит только настоящая проверка.
     dom.panel.appendChild(h('p', { class: 'esh-note', text: `Последняя проверка: ${st.lastCheckAt ? hhmm(st.lastCheckAt) : 'ещё не было'}` }));
+    if (cfg && cfg.personKey) dom.panel.appendChild(h('p', { class: 'esh-person-line', text: 'Ищу для: ' + (cfg.personLabel || 'другого человека из аккаунта') }));
     dom.panel.appendChild(h('div', {}, lines));
+    if (!st.running && cfg && cfg.finished && !lines.length) {
+      dom.panel.appendChild(h('div', {}, cfg.finished.items.map((t) => h('div', { class: 'esh-status-target' }, [
+        h('p', { text: `${t.state === 'done' ? '✅' : '⛔'} ${t.title}: ${t.state === 'done' ? 'выполнено' : 'остановлено'}` }),
+        t.note ? h('p', { class: t.state === 'done' ? 'esh-note' : 'esh-warn', text: t.note }) : null,
+      ]))));
+    }
     const logBox = renderLog(logEvents);
     dom.panel.appendChild(logBox);
     logBox.scrollTop = logScrollTop;
@@ -2633,15 +3271,20 @@
         h('span', { text: 'Не гасить экран, пока идёт поиск' }),
       ]));
     }
-    const stopBtn = h('button', { class: 'esh-btn danger', text: 'Остановить поиск', onclick: onStop });
-    dom.panel.appendChild(h('div', { class: 'esh-btns' }, [stopBtn]));
+    const btns = st.running
+      ? [
+        h('button', { class: 'esh-btn', text: 'Изменить условия', onclick: openWizardEdit }),
+        h('button', { class: 'esh-btn danger', text: 'Остановить поиск', onclick: onStop }),
+      ]
+      : [h('button', { class: 'esh-btn primary', text: '🎯 Настроить охотника', onclick: () => openWizardGuarded(1) })];
+    dom.panel.appendChild(h('div', { class: 'esh-btns' }, btns));
   }
 
   function describeState(t) {
     if (t.state === 'stopped') return `остановлено (${t.note || 'причина неизвестна'})`;
     if (t.state === 'done') return 'готово';
-    if (t.state === 'improving') return 'записано, ищу раньше';
-    return 'проверяю расписание';
+    if (t.state === 'improving') return t.lastResult ? `записано, ищу раньше: ${t.lastResult}` : 'записано, ищу раньше';
+    return t.lastResult || 'проверяю расписание';
   }
 
   // describeTarget начинает с «<название>: …» — название уже есть строкой выше.
@@ -2659,10 +3302,92 @@
     wizard.open = true;
     wizard.step = step;
     showPanel();
-    if (step === 1) loadStep1();
-    else if (step === 2) renderStep2(wizard.selected);
+    if (step === 1) {
+      // Мастер открывается для того же человека, для которого идёт поиск.
+      const saved = ui.loadConfig(storage);
+      wizard.personKey = (saved && saved.personKey) || null;
+      loadStep1();
+    }
+    else if (step === 2) loadStep2();
     else if (step === 3) loadStep3();
     else if (step === 4) renderStep4();
+  }
+
+  /* ==================== изменить условия, не останавливая поиск ==================== */
+  // Мастер открывается с теми же целями и условиями, что у идущего поиска.
+  // Поиск всё это время идёт по прежним условиям: в ядро ничего не
+  // передаём, на паузу не ставим. Новые условия проверяет пробный прогон
+  // (core.previewTargets), а подменяет их core.replaceTargets — без остановки.
+  // Человек при правке не меняется: для другого человека поиск нужно
+  // остановить и настроить заново.
+  function openWizardEdit() {
+    if (!core.status().running) { openWizardGuarded(1); return; }
+    const cfg = ui.loadConfig(storage) || {};
+    const saved = cfg.wizard && Array.isArray(cfg.wizard.ids) ? cfg.wizard : null;
+    wizard.prefill = {
+      ids: saved ? saved.ids : (cfg.targets || []).map((t) => t.id),
+      forms: saved ? (saved.forms || {}) : {},
+      targets: cfg.targets || [],
+    };
+    wizard.selected = [];
+    wizard.forms = {};
+    wizard.editing = true;
+    openWizard(1);
+  }
+
+  // Повторная правка после того, как поиск успел что-то записать: данные из
+  // ЕМИАС загружаем заново, а выбранное и условия человека сохраняем.
+  function reloadEdit() {
+    wizard.prefill = { ids: wizard.selected.map((o) => o.id), forms: { ...wizard.forms }, targets: [] };
+    wizard.selected = [];
+    wizard.forms = {};
+    wizard.editing = true;
+    openWizard(1);
+  }
+
+  function applyPrefill() {
+    const p = wizard.prefill;
+    wizard.prefill = null;
+    if (!p) return;
+    const all = [...(wizard.options || []), ...(wizard.specialities || [])];
+    wizard.editNotRestored = [];
+    for (const id of p.ids) {
+      const o = all.find((x) => x.id === id);
+      if (!o || isSelected(o)) continue;
+      wizard.selected.push(o);
+      if (p.forms[id]) { wizard.forms[id] = { ...p.forms[id], open: null }; continue; }
+      // Условия не сохранены (поиск запускала прошлая версия): собираем
+      // форму из самой цели и сверяем, что получилось то же самое.
+      const old = p.targets.find((t) => t.id === id);
+      if (!old) continue;
+      const form = ui.formFromTarget(old, o, defaultForm(o));
+      wizard.forms[id] = form;
+      let same = false;
+      try { same = describeConditions(ui.buildTarget(o, ui.normalizeForm(form))) === describeConditions(old); } catch (e) { same = false; }
+      if (!same) wizard.editNotRestored.push(o.title);
+    }
+  }
+
+  function cancelEdit() {
+    wizard.editing = false;
+    if (core.status().running) openStatusPanel();
+    else hidePanel();
+  }
+
+  // Плашка вверху каждого шага при правке: поиск идёт, правку можно отменить.
+  function editBanner() {
+    if (!wizard.editing) return null;
+    return h('div', { class: 'esh-edit-box' }, [
+      h('p', { class: 'esh-note', text: 'Поиск идёт по прежним условиям. Новые начнут действовать, когда вы нажмёте «Применить изменения».' }),
+      h('button', { class: 'esh-btn', text: 'Отменить изменения', onclick: cancelEdit }),
+    ]);
+  }
+
+  // Что сохранить из мастера, чтобы при правке открыть те же условия.
+  function wizardSnapshot() {
+    const forms = {};
+    for (const o of wizard.selected) if (wizard.forms[o.id]) forms[o.id] = { ...wizard.forms[o.id], open: null };
+    return { ids: wizard.selected.map((o) => o.id), forms };
   }
 
   function renderLoading(title) {
@@ -2684,8 +3409,34 @@
   async function loadStep1() {
     renderLoading('Шаг 1 из 3. Что ищем');
     try {
-      const options = await core.discover();
+      // Сначала переключаемся на выбранного человека: направления, записи и
+      // список врачей у каждого свои. Если его в аккаунте больше нет, честно
+      // говорим об этом и показываем данные вошедшего человека.
+      wizard.personError = null;
+      // При правке идущего поиска человека не переключаем: поиск продолжает
+      // работать под ним, и смена полиса посреди проверки недопустима.
+      if (!wizard.editing) {
+        try { await core.usePerson(wizard.personKey); }
+        catch (e) {
+          wizard.personError = (e && e.message) || 'не получилось выбрать человека';
+          wizard.personKey = null;
+          await core.usePerson(null);
+        }
+      }
+      wizard.people = await core.listPeople().catch(() => []);
+      // Список специальностей для записи без направления грузим вместе с
+      // направлениями, но его ошибка шаг 1 не ломает: направления и записи
+      // всё равно показываем.
+      const [options, specs] = await Promise.all([
+        core.discover(),
+        SPECIALITY_BOOKING
+          ? core.specialities().then((list) => ({ list }), (e) => ({ error: (e && e.message) || 'не загрузился' }))
+          : Promise.resolve({ list: [] }),
+      ]);
       wizard.options = options;
+      wizard.specialities = specs.list || null;
+      wizard.specialitiesError = specs.error || null;
+      if (wizard.editing) applyPrefill();
       renderStep1(options);
     } catch (e) {
       renderLoadError('Шаг 1 из 3. Что ищем', e && e.message, loadStep1);
@@ -2707,7 +3458,11 @@
     const box = h('div', { class: 'esh-opt' + (supported ? '' : ' disabled') });
     const checkbox = h('input', {
       type: 'checkbox', checked: isSelected(option), disabled: !supported,
-      onchange: (e) => toggleOption(option, e.target.checked),
+      onchange: (e) => {
+        toggleOption(option, e.target.checked);
+        // Снятая специальность возвращается в список «выберите врача…».
+        if (option.scenario === 'bookSpeciality' && !e.target.checked) renderStep1(wizard.options);
+      },
     });
     box.appendChild(h('label', { class: 'esh-row' }, [
       checkbox,
@@ -2721,6 +3476,7 @@
   }
 
   function describeOptionMeta(option) {
+    if (option.scenario === 'bookSpeciality') return 'без направления, к любому свободному врачу';
     const parts = [];
     if (option.current) parts.push('сейчас записано на ' + ui.human(option.current));
     if (option.address) parts.push(ui.stripCampus(option.address));
@@ -2731,12 +3487,17 @@
 
   function renderStep1(options) {
     clear(dom.panel);
-    dom.panel.appendChild(h('h3', { text: 'Шаг 1 из 3. Что ищем' }));
+    dom.panel.appendChild(h('h3', { text: wizard.editing ? 'Изменить условия. Шаг 1 из 3' : 'Шаг 1 из 3. Что ищем' }));
+    const banner = editBanner();
+    if (banner) dom.panel.appendChild(banner);
+    const personBlock = renderPersonBlock();
+    if (personBlock) dom.panel.appendChild(personBlock);
     if (!options.length) {
       dom.panel.appendChild(h('p', { class: 'esh-note', text: 'Нет направлений и записей, с которыми охотник умеет работать.' }));
     }
     const list = h('div', {}, options.map(renderOptionRow));
     dom.panel.appendChild(list);
+    if (SPECIALITY_BOOKING) dom.panel.appendChild(renderSpecialityBlock());
     const next = h('button', {
       class: 'esh-btn primary', text: 'Далее', disabled: wizard.selected.length === 0,
       onclick: () => openWizard(2),
@@ -2745,19 +3506,111 @@
     dom.panel.appendChild(h('div', { class: 'esh-btns' }, [next]));
   }
 
+  // Для кого ищем: показываем, только если в аккаунте больше одного человека.
+  // Имён ЕМИАС в этом списке не отдаёт, поэтому людей различаем по последним
+  // цифрам полиса и дате рождения. Смена человека перезагружает шаг 1 и
+  // сбрасывает выбранное: направления и записи у каждого свои.
+  function personLabel(key) {
+    const p = (wizard.people || []).find((x) => x.key === key);
+    return p ? p.label : '';
+  }
+
+  function renderPersonBlock() {
+    const people = wizard.people || [];
+    if (wizard.editing) {
+      if (!wizard.personKey) return null;
+      return h('p', { class: 'esh-person-line', text: 'Ищу для: ' + (personLabel(wizard.personKey) || 'другого человека из аккаунта') });
+    }
+    if (people.length < 2 && !wizard.personError) return null;
+    const box = h('div', { class: 'esh-people-box' });
+    if (wizard.personError) box.appendChild(h('p', { class: 'esh-warn', text: wizard.personError }));
+    if (people.length < 2) return box;
+    box.appendChild(h('div', { class: 'esh-sublabel', text: 'Для кого ищем' }));
+    box.appendChild(h('div', { class: 'esh-people' }, people.map((p) => {
+      const key = p.self ? null : p.key;
+      return h('button', {
+        type: 'button', class: 'esh-person' + (key === wizard.personKey ? ' on' : ''),
+        text: p.self ? 'Для себя' : p.label,
+        onclick: () => selectPerson(key),
+      });
+    })));
+    box.appendChild(h('p', { class: 'esh-note', text: 'Здесь все, чьи полисы есть в вашем аккаунте ЕМИАС. Имён ЕМИАС в этом списке не показывает, поэтому указаны последние цифры полиса и дата рождения.' }));
+    return box;
+  }
+
+  function selectPerson(key) {
+    if (key === wizard.personKey) return;
+    wizard.personKey = key;
+    wizard.selected = [];
+    wizard.forms = {};
+    loadStep1();
+  }
+
+  // Запись к врачу без направления: выбранные специальности — такими же
+  // строками с галочкой, как направления, а ниже список, чтобы добавить ещё.
+  // Снятая галочка убирает специальность из выбора.
+  function renderSpecialityBlock() {
+    const box = h('div', { class: 'esh-spec' });
+    box.appendChild(h('div', { class: 'esh-sublabel', text: 'Записаться к врачу без направления' }));
+    const chosen = wizard.selected.filter((o) => o.scenario === 'bookSpeciality');
+    for (const o of chosen) {
+      box.appendChild(renderOptionRow(o));
+    }
+    if (wizard.specialitiesError) {
+      box.appendChild(h('p', { class: 'esh-warn', text: 'Список врачей не загрузился: ' + wizard.specialitiesError }));
+      return box;
+    }
+    const specs = wizard.specialities || [];
+    const rest = specs.filter((o) => !isSelected(o));
+    if (!rest.length) return box;
+    const select = h('select', {
+      class: 'esh-select',
+      onchange: (e) => {
+        const picked = specs.find((o) => o.id === e.target.value);
+        if (!picked || picked.supported === false) return;
+        toggleOption(picked, true);
+        renderStep1(wizard.options);
+      },
+    }, [
+      h('option', { value: '', text: chosen.length ? 'добавить ещё врача…' : 'выберите врача…' }),
+      ...rest.map((o) => h('option', { value: o.id, disabled: o.supported === false,
+        text: o.supported === false ? `${o.title} (пока не умею)` : o.title })),
+    ]);
+    box.appendChild(select);
+    box.appendChild(h('p', { class: 'esh-note', text: 'Например, к терапевту или педиатру. Охотник запишет к любому свободному врачу этой специальности, а на шаге 2 можно выбрать адрес и врача по фамилии.' }));
+    return box;
+  }
+
   /* ==================== шаг 2: условия для каждого выбранного пункта ==================== */
+  // Для записи без направления цели визита отдаёт ЕМИАС, и у каждой
+  // специальности они свои. Спрашиваем один раз и запоминаем в самом пункте.
+  async function loadStep2() {
+    const need = wizard.selected.filter((o) => o.scenario === 'bookSpeciality' && !o.purposes);
+    if (need.length) {
+      renderLoading('Шаг 2 из 3. Условия');
+      for (const o of need) {
+        try { o.purposes = await core.specialityPurposes(o); o.purposesError = null; }
+        catch (e) { o.purposes = null; o.purposesError = (e && e.message) || 'ЕМИАС не отдал цели визита'; }
+      }
+    }
+    renderStep2(wizard.selected);
+  }
+
   function ensureForm(option) {
-    if (!wizard.forms[option.id]) {
-      wizard.forms[option.id] = {
+    if (!wizard.forms[option.id]) wizard.forms[option.id] = defaultForm(option);
+    return wizard.forms[option.id];
+  }
+
+  function defaultForm(option) {
+    return {
         // Для новой записи 'earlier' показывается как «как можно раньше».
         when: 'earlier',
         day: '', dateFrom: '', dateTo: '', timeFrom: '', timeTo: '',
         where: option.address ? 'sameCampus' : 'any', addressContains: '',
         respectTravel: true, mode: 'auto', purpose: 'unwell', afterBooking: 'stop',
         addrAny: [], addrNone: [], doctor: 'any', docAny: [], docNone: [], open: null, whenPreset: 'asap',
-      };
-    }
-    return wizard.forms[option.id];
+        specPurposeId: null,
+    };
   }
 
   // Направление к врачу с needPurpose: true — сайт требует выбрать цель визита
@@ -2804,7 +3657,7 @@
   // к врачу по направлению (если направление не к конкретному врачу) и
   // перенос записи к врачу.
   function doctorChoice(option) {
-    return option.scenario === 'shiftDoctor'
+    return option.scenario === 'shiftDoctor' || option.scenario === 'bookSpeciality'
       || (option.scenario === 'bookDoctor' && !(option.source && option.source.availableResourceId));
   }
 
@@ -2917,6 +3770,17 @@
         (v) => update({ purpose: v, open: null }));
     }
 
+    // цель визита для записи без направления: варианты дал ЕМИАС
+    if (option.scenario === 'bookSpeciality' && Array.isArray(option.purposes) && option.purposes.length) {
+      const chosen = option.purposes.find((p) => String(p.inquiryPurposeId) === String(form.specPurposeId)) || option.purposes[0];
+      // «Раздел / Цель» → каждую часть с маленькой буквы, но сокращения
+      // вроде «ЛОР» или «ОРВИ» оставляем как есть.
+      const low = (t) => t.split(' / ').map((x) => (/^[А-ЯЁA-Z][а-яёa-z]/.test(x) ? x.charAt(0).toLowerCase() + x.slice(1) : x)).join(' / ');
+      item('specPurpose', null, 'цель: ' + low(chosen.title), ',',
+        option.purposes.map((p) => [String(p.inquiryPurposeId), p.title]), String(chosen.inquiryPurposeId),
+        (v) => update({ specPurposeId: v, open: null }));
+    }
+
     // как записывать и что потом
     item('mode', 'найду окошко и ', form.mode === 'confirm' ? 'сначала спрошу вас' : 'запишу сразу', ',',
       [['auto', 'запишу сразу'], ['confirm', 'сначала спрошу вас']], form.mode, (v) => update({ mode: v, open: null }));
@@ -2936,6 +3800,7 @@
   }
 
   function stepTwoError(option, form) {
+    if (option.scenario === 'bookSpeciality' && option.purposesError) return option.purposesError;
     if (form.whenPreset === 'custom' || (!form.whenPreset && form.when === 'range')) {
       if (!form.dateFrom && !form.dateTo && !form.timeFrom && !form.timeTo) return 'укажите даты или время';
       if (form.dateFrom && form.dateTo && form.dateFrom > form.dateTo) return 'дата «с» позже даты «по»';
@@ -2961,7 +3826,12 @@
 
   function renderStep2(selected) {
     clear(dom.panel);
-    dom.panel.appendChild(h('h3', { text: 'Шаг 2 из 3. Условия' }));
+    dom.panel.appendChild(h('h3', { text: wizard.editing ? 'Изменить условия. Шаг 2 из 3' : 'Шаг 2 из 3. Условия' }));
+    const banner = editBanner();
+    if (banner) dom.panel.appendChild(banner);
+    if (wizard.editing && wizard.editNotRestored && wizard.editNotRestored.length) {
+      dom.panel.appendChild(h('p', { class: 'esh-warn', text: `Не смог точно восстановить прежние условия: ${wizard.editNotRestored.join(', ')}. Проверьте их. Как было и как станет, покажу на следующем шаге.` }));
+    }
     dom.panel.appendChild(h('div', {}, selected.map(renderTargetCard)));
     const hasErrors = selected.some((o) => stepTwoError(o, ensureForm(o)));
     const back = h('button', { class: 'esh-btn', text: 'Назад', onclick: backToStep1 });
@@ -2986,10 +3856,17 @@
   /* ==================== шаг 3: холостой прогон и запуск ==================== */
   async function loadStep3() {
     renderLoading('Шаг 3 из 3. Проверка');
-    wizard.builtTargets = wizard.selected.map((o) => ui.buildTarget(o, ui.normalizeForm(ensureForm(o))));
-    core.setTargets(wizard.builtTargets);
+    wizard.builtTargets = wizard.selected.map((o) => {
+      const t = ui.buildTarget(o, ui.normalizeForm(ensureForm(o)));
+      return wizard.personKey ? { ...t, personKey: wizard.personKey } : t;
+    });
     try {
-      wizard.report = await core.dryRun();
+      if (wizard.editing) {
+        wizard.report = await core.previewTargets(wizard.builtTargets);
+      } else {
+        core.setTargets(wizard.builtTargets);
+        wizard.report = await core.dryRun();
+      }
       wizard.checked = false;
       renderStep3(wizard.report);
     } catch (e) {
@@ -3011,7 +3888,14 @@
 
   function renderStep3(report) {
     clear(dom.panel);
-    dom.panel.appendChild(h('h3', { text: 'Шаг 3 из 3. Проверка' }));
+    dom.panel.appendChild(h('h3', { text: wizard.editing ? 'Изменить условия. Шаг 3 из 3' : 'Шаг 3 из 3. Проверка' }));
+    const banner = editBanner();
+    if (banner) dom.panel.appendChild(banner);
+    if (wizard.personKey) dom.panel.appendChild(h('p', { class: 'esh-person-line', text: 'Ищу для: ' + (personLabel(wizard.personKey) || 'другого человека из аккаунта') }));
+    if (wizard.editing) {
+      const diff = renderEditDiff();
+      if (diff) dom.panel.appendChild(diff);
+    }
     dom.panel.appendChild(h('p', { class: 'esh-note', text: 'Холостой прогон: что охотник сделал бы прямо сейчас. Пока никуда не записывал.' }));
     dom.panel.appendChild(h('div', {}, report.items.map(renderReportItem)));
     const checkbox = h('input', {
@@ -3021,7 +3905,9 @@
     dom.panel.appendChild(h('label', { class: 'esh-row' }, [checkbox, h('span', { text: 'Я проверил(а), всё верно' })]));
     const btns = [];
     if (wizard.selected.length) btns.push(h('button', { class: 'esh-btn', text: 'Назад', onclick: () => openWizard(2) }));
-    btns.push(h('button', { class: 'esh-btn primary', text: 'Запустить охоту', disabled: !wizard.checked, onclick: onStart }));
+    btns.push(wizard.editing
+      ? h('button', { class: 'esh-btn primary', text: 'Применить изменения', disabled: !wizard.checked, onclick: onApplyEdit })
+      : h('button', { class: 'esh-btn primary', text: 'Запустить охоту', disabled: !wizard.checked, onclick: onStart }));
     dom.panel.appendChild(h('div', { class: 'esh-btns' }, btns));
   }
 
@@ -3050,7 +3936,15 @@
       await core.start();
       // C-1 п.2: новое подтверждение снимает паузу (новый объект настроек
       // без paused/pausedAt).
-      ui.saveConfig(storage, { enabled: true, paused: false, targets: wizard.builtTargets, confirmedFor: wizard.report.targetsHash });
+      ui.saveConfig(storage, {
+        enabled: true, paused: false, targets: wizard.builtTargets, confirmedFor: wizard.report.targetsHash,
+        // Для кого ищем — только при запуске: выбор в мастере без запуска
+        // не должен менять уже идущий поиск.
+        personKey: wizard.personKey || undefined,
+        personLabel: wizard.personKey ? personLabel(wizard.personKey) : undefined,
+        // Чтобы «Изменить условия» открывал мастер с теми же условиями.
+        wizard: wizardSnapshot(),
+      });
       runningFor = wizard.report.targetsHash;
       // Minor: сразу после старта проверок ещё не было — не выдумываем время
       // последней проверки.
@@ -3060,6 +3954,82 @@
     } catch (e) {
       renderLoadError('Шаг 3 из 3. Проверка', e && e.message, () => renderStep3(wizard.report));
     }
+  }
+
+  // Как было и как станет: по целям, у которых изменились условия, плюс
+  // добавленные и убранные цели.
+  function renderEditDiff() {
+    const cfg = ui.loadConfig(storage) || {};
+    const before = new Map((cfg.targets || []).map((t) => [t.id, t]));
+    const after = new Map((wizard.builtTargets || []).map((t) => [t.id, t]));
+    const rows = [];
+    for (const [id, t] of after) {
+      const old = before.get(id);
+      const now = describeConditions(t);
+      if (!old) { rows.push(h('p', { text: `➕ ${t.title}: ${now}` })); continue; }
+      const was = describeConditions(old);
+      if (was === now) continue;
+      rows.push(h('p', { text: `✏️ ${t.title}` }));
+      rows.push(h('p', { class: 'esh-note', text: 'Было: ' + was }));
+      rows.push(h('p', { class: 'esh-note', text: 'Станет: ' + now }));
+    }
+    for (const [id, t] of before) if (!after.has(id)) rows.push(h('p', { text: `➖ ${t.title}: больше не ищу` }));
+    if (!rows.length) rows.push(h('p', { class: 'esh-note', text: 'Условия не изменились.' }));
+    return h('div', { class: 'esh-opt' }, [h('div', { class: 'title', text: 'Что меняется' }), ...rows]);
+  }
+
+  function onApplyEdit() {
+    const title = 'Изменить условия. Шаг 3 из 3';
+    if (!wizard.builtTargets || !wizard.builtTargets.length) {
+      renderLoadError(title, 'Ничего не выбрано. Вернитесь к шагу 1.', reloadEdit);
+      return;
+    }
+    let res;
+    try {
+      res = core.replaceTargets(wizard.report.id);
+    } catch (e) {
+      if (e && e.code === 'changed') {
+        clear(dom.panel);
+        dom.panel.appendChild(h('h3', { text: title }));
+        dom.panel.appendChild(h('p', { class: 'esh-warn', text: 'Пока вы меняли условия, охотник записал или перенёс запись. Новые условия не применил: они собраны по старым данным. Поиск идёт по прежним условиям.' }));
+        dom.panel.appendChild(h('div', { class: 'esh-btns' }, [
+          h('button', { class: 'esh-btn', text: 'Отменить изменения', onclick: cancelEdit }),
+          h('button', { class: 'esh-btn primary', text: 'Проверить условия заново', onclick: reloadEdit }),
+        ]));
+        return;
+      }
+      if (e && e.code === 'notRunning') {
+        clear(dom.panel);
+        dom.panel.appendChild(h('h3', { text: title }));
+        dom.panel.appendChild(h('p', { class: 'esh-warn', text: 'Пока вы меняли условия, поиск остановился. Можно запустить его с новыми условиями.' }));
+        dom.panel.appendChild(h('div', { class: 'esh-btns' }, [
+          h('button', { class: 'esh-btn', text: 'Закрыть', onclick: hidePanel }),
+          h('button', { class: 'esh-btn primary', text: 'Проверить и запустить', onclick: () => { wizard.editing = false; openWizard(3); } }),
+        ]));
+        return;
+      }
+      renderLoadError(title, e && e.message, () => loadStep3());
+      return;
+    }
+    const cfg = ui.loadConfig(storage) || {};
+    const next = {
+      ...cfg, enabled: true, paused: false, targets: wizard.builtTargets, confirmedFor: res.targetsHash,
+      wizard: wizardSnapshot(),
+    };
+    delete next.pausedAt;
+    delete next.finished;
+    // runningFor до сохранения: иначе проверка «настройки поменяли в другой
+    // вкладке» (yieldIfReconfigured) приняла бы новые настройки за чужие.
+    runningFor = res.targetsHash;
+    ui.saveConfig(storage, next);
+    clearAllConfirmCards(); // старые вопросы «записать?» относятся к прежним условиям
+    wizard.editing = false;
+    clear(dom.panel);
+    dom.panel.appendChild(h('h3', { text: 'Условия изменены' }));
+    dom.panel.appendChild(h('p', {}, 'Поиск не останавливался. Следующая проверка пойдёт уже по новым условиям.'));
+    dom.panel.appendChild(h('div', { class: 'esh-btns' }, [
+      h('button', { class: 'esh-btn primary', text: 'Понятно', onclick: openStatusPanel }),
+    ]));
   }
 
   function onStop() {
@@ -3328,7 +4298,7 @@
   // rel=noreferrer не даёт браузеру передать, с какой страницы перешли.
   // test/security.test.js разрешает ровно эту строку и ровно одно её
   // использование — как href ссылки.
-  const DONATE_URL = 'https://t.tb.ru/pm_short/6lKWxzCflJH';
+  const DONATE_URL = 'https://c2c.cbrpay.ru/BS1I0079PBLUDVTL90SRPEFL3GOV6RE4';
   const THANKS_KEY = 'emiasSlotHunter:thanks';
 
   function loadThanks() {
@@ -3419,7 +4389,7 @@
     const cfg = ui.loadConfig(storage);
     if (cfg && cfg.lastBooked) { const next = { ...cfg }; delete next.lastBooked; ui.saveConfig(storage, next); }
     if (core.status().running) setBadge({ kind: 'running', text: '👀 Ищу слоты', detail: runningDetail() });
-    else if (finishedAll) setBadge({ kind: 'idle', text: '✅ Готово', detail: 'все цели выполнены' });
+    else if (finishedAll) setBadge(finishedBadge((ui.loadConfig(storage) || {}).finished));
     else if (preBookedBadge) setBadge(preBookedBadge);
   }
 
@@ -3442,10 +4412,27 @@
     runningFor = null;
     stopStatusRefresh();
     const cfg = ui.loadConfig(storage) || {};
-    ui.saveConfig(storage, { ...cfg, enabled: false });
+    // Итог сохраняем в настройках: причину остановки видно и после перезагрузки.
+    const finished = { at: Date.now(), items: all.map((t) => ({ title: t.title, state: t.state, note: t.note || '' })) };
+    ui.saveConfig(storage, { ...cfg, enabled: false, finished });
     finishedAll = true;
+    const stopped = finished.items.filter((t) => t.state === 'stopped');
+    if (stopped.length) {
+      notify('ЕМИАС: поиск остановлен', `${stopped[0].title}: ${stopped[0].note || 'цель остановлена'}`);
+      if (!showBookedBadge()) setBadge(finishedBadge(finished));
+      return;
+    }
     notify('ЕМИАС: поиск завершён', 'Все цели выполнены, охотник остановился');
-    if (!showBookedBadge()) setBadge({ kind: 'idle', text: '✅ Готово', detail: 'все цели выполнены' });
+    if (!showBookedBadge()) setBadge(finishedBadge(finished));
+  }
+
+  // Значок после завершения: «✅ Готово» только если все цели выполнены.
+  // Если хоть одну цель пришлось остановить, это не успех: значок красный,
+  // по клику открывается итог с причиной.
+  function finishedBadge(finished) {
+    const stopped = ((finished && finished.items) || []).filter((t) => t.state === 'stopped');
+    if (stopped.length) return { kind: 'stopped', text: '⛔ Поиск остановлен', detail: 'нажмите, чтобы узнать почему' };
+    return { kind: 'idle', text: '✅ Готово', detail: 'все цели выполнены' };
   }
 
   function onFound(payload) {
@@ -3647,6 +4634,10 @@
     const cfg = ui.loadConfig(storage);
     if (!cfg || !cfg.enabled || !Array.isArray(cfg.targets) || !cfg.targets.length) return { status: 'off' };
     if (cfg.paused) return { status: 'paused', cfg };
+    // Поиск сохранён для конкретного человека: переключаемся на него до
+    // прогона. Если его в аккаунте нет, молча под своим полисом не ищем.
+    try { await core.usePerson(cfg.personKey || null); }
+    catch (e) { return { status: 'personMissing', cfg, message: (e && e.message) || '' }; }
     core.setTargets(cfg.targets);
     const report = await core.dryRun();
     if (attempt !== startAttempt) return { status: 'superseded' };
@@ -3695,7 +4686,10 @@
 
     const cfg = ui.loadConfig(storage);
     if (!cfg || !cfg.enabled || !Array.isArray(cfg.targets) || !cfg.targets.length) {
-      setBadge({ kind: 'idle', text: '🎯 Настроить охотника', detail: '' });
+      // Поиск остановился сам и не всё получилось: после перезагрузки
+      // продолжаем показывать это, пока человек не настроит охотника заново.
+      const stoppedBefore = cfg && cfg.finished && (cfg.finished.items || []).some((t) => t.state === 'stopped');
+      setBadge(stoppedBefore ? finishedBadge(cfg.finished) : { kind: 'idle', text: '🎯 Настроить охотника', detail: '' });
       return;
     }
     if (cfg.paused) {
@@ -3719,6 +4713,8 @@
       startStatusRefresh();
     } else if (r.status === 'mismatch') {
       showReconfirm(r.cfg, r.report);
+    } else if (r.status === 'personMissing') {
+      setBadge({ kind: 'needDryRun', text: '🔴 Выберите, для кого искать', detail: r.message });
     } else if (r.status === 'off') {
       // I-1: пока шёл прогон, поиск выключили (здесь или в другой вкладке).
       if (badgeState.kind === 'resuming') setBadge({ kind: 'idle', text: '🎯 Настроить охотника', detail: '' });

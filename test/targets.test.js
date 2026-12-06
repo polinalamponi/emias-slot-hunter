@@ -51,7 +51,19 @@ test('фильтр по адресу отбрасывает чужие каби�
   const t = createTargets({ api, filters, util });
   const r = await t.search({ ...labTarget, addressContains: 'к. 28' }, { now: NOW, appointments: [] });
   assert.equal(r.candidates.length, 0);
-  assert.match(r.notes.join(' '), /адрес/i);
+  assert.match(r.info.join(' '), /адрес/i);
+});
+
+test('кабинет с чужим адресом в списке врачей: расписание не запрашивается, в журнал не пишется', async () => {
+  // Как в настоящем ответе getDoctorsInfo: у кабинета в списке уже есть адрес.
+  const withRoom = JSON.parse(JSON.stringify(doctorsLi));
+  withRoom.payload.doctorsInfo[0].availableResources[0].complexResource[0].room = { number: '1', defaultAddress: 'улица Тестовая, д. 2' };
+  const api = fakeApi([['getDoctorsInfoForLI', { ok: true, json: withRoom }], ['getAvailableResourceScheduleInfo', { ok: true, json: schedule }]]);
+  const t = createTargets({ api, filters, util });
+  const r = await t.search({ ...labTarget, addressContains: 'улица Другая' }, { now: NOW, appointments: [] });
+  assert.ok(!api.calls.some((c) => c.path.includes('getAvailableResourceScheduleInfo')), 'расписание чужого кабинета не запрашивается');
+  assert.match(r.info.join(' '), /по другому адресу: 1/);
+  assert.doesNotMatch(r.notes.join(' '), /по другому адресу/);
 });
 
 test('shiftLab передаёт appointmentId и moId записи', async () => {
@@ -176,7 +188,7 @@ test('CRITICAL: несовпадение id кабинета в расписан
   const t = createTargets({ api, filters, util });
   const r = await t.search(labTarget, { now: NOW, appointments: [] });
   assert.equal(r.candidates.length, 0);
-  assert.match(r.notes.join(' '), /адрес/i);
+  assert.match([...r.notes, ...r.info].join(' '), /адрес/i);
 });
 
 test('collectResources пропускает notAvailable-кабинеты и дедуплицирует ресурсы по id', async () => {
@@ -609,4 +621,29 @@ test('doctorContains: фильтр по фамилии врача и ожида�
   assert.equal(r.candidates.length, 0);
   assert.match(r.notes[0], /Врача «Юшков» сейчас нет среди свободных/);
   assert.equal(api2.calls.filter((c) => c.path.includes('getAvailableResourceScheduleInfo')).length, 0);
+});
+
+function doctorsWithRoomAddress(address) {
+  const d = JSON.parse(JSON.stringify(doctorsLi));
+  d.payload.doctorsInfo[0].availableResources[0].complexResource[0].room = { number: '1', defaultAddress: address };
+  return d;
+}
+
+test('холостой прогон называет адреса отсеянных кабинетов', async () => {
+  const api = fakeApi([['getDoctorsInfoForLI', { ok: true, json: doctorsLi }], ['getAvailableResourceScheduleInfo', { ok: true, json: schedule }]]);
+  const t = createTargets({ api, filters, util });
+  const r = await t.search({ ...labTarget, addressContains: 'улица Другая' }, { now: NOW, appointments: [], verifyAddresses: true });
+  assert.match(r.info.join(' '), /по другому адресу: 1 \(улица Тестовая, д\. 2\)/);
+});
+
+test('холостой прогон: адрес в списке врачей чужой, а в расписании нужный — кабинет не отсекается, есть предупреждение', async () => {
+  const api = fakeApi([['getDoctorsInfoForLI', { ok: true, json: doctorsWithRoomAddress('улица Другая, д. 9') }], ['getAvailableResourceScheduleInfo', { ok: true, json: schedule }]]);
+  const t = createTargets({ api, filters, util });
+  const r = await t.search({ ...labTarget, addressContains: 'улица Тестовая, д. 2' }, { now: NOW, appointments: [], verifyAddresses: true });
+  assert.ok(r.candidates.length > 0, 'кабинет с нужным адресом в расписании не отсечён');
+  assert.match(r.addressWarnings.join(' '), /не совпал с адресом в расписании/);
+});
+
+test('адрес с двойным или неразрывным пробелом подходит под фильтр', () => {
+  assert.ok(filters.addressMatches('улица  Тестовая,\u00a0д. 3, к. 1', 'улица Тестовая, д. 3'));
 });

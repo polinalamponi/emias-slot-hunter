@@ -333,7 +333,7 @@ test('интерфейс: после записи предлагает подд�
   const card = ui.root.querySelector('.esh-thanks');
   assert.ok(card, 'после записи появилась карточка благодарности');
   const link = card.querySelectorAll('a')[0];
-  assert.equal(link.href, 'https://t.tb.ru/pm_short/6lKWxzCflJH');
+  assert.equal(link.href, 'https://c2c.cbrpay.ru/BS1I0079PBLUDVTL90SRPEFL3GOV6RE4');
   assert.equal(link.target, '_blank');
   assert.equal(link.rel, 'noopener noreferrer');
   assert.ok(JSON.parse(env.storage.getItem('emiasSlotHunter:thanks')).shownAt, 'время показа запомнено');
@@ -412,4 +412,31 @@ test('интерфейс: после входа не мигает «Не наш�
   await flush();
   assert.equal(ui.core.status().running, true, 'поиск продолжился');
   assert.doesNotMatch(badge(), /Проверяю вход|Войдите/);
+});
+
+// Живая проверка 1.12: ЕМИАС остановил цель (у неё — анкета о симптомах), а
+// значок показывал «✅ Готово, все цели выполнены», и причину нигде не
+// прочитать. Теперь — отдельный красный значок, итог в настройках и журнал,
+// который переживает перезагрузку.
+test('интерфейс: цель остановлена — «⛔ Поиск остановлен», причина в итоге и в журнале', async () => {
+  const env = await environment({
+    mode: 'auto', scenario: 'bookLab',
+    intercept: async (url) => (url.includes('createAppointment') ? reply({ errorCode: 'SA_REFERRAL_EXPIRED' }, 400) : null),
+  });
+  const ui = await mountUi(env);
+  await env.timer.queue.shift()();
+  await new Promise(setImmediate);
+  const badge = ui.root.querySelector('.esh-badge').textContent;
+  assert.match(badge, /⛔ Поиск остановлен/);
+  assert.doesNotMatch(badge, /Готово/);
+  const cfg = JSON.parse(env.storage.getItem('emiasSlotHunter:config'));
+  assert.equal(cfg.enabled, false);
+  assert.equal(cfg.finished.items[0].state, 'stopped');
+  assert.match(cfg.finished.items[0].note, /Направление истекло/);
+  const log = JSON.parse(env.storage.getItem('emiasSlotHunter:log'));
+  assert.ok(log.some((e) => /Направление истекло/.test(e.msg)), 'причина есть в сохранённом журнале');
+
+  // После перезагрузки страницы значок по-прежнему красный, а не «Настроить».
+  const again = await mountUi(env, { expectRunning: false });
+  assert.match(again.root.querySelector('.esh-badge').textContent, /⛔ Поиск остановлен/);
 });

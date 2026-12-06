@@ -333,3 +333,35 @@ test('готовые варианты «когда»: утро, вечер, до
   const asap = build(fresh, 'asap');
   assert.deepEqual([asap.dateFrom, asap.timeFrom, asap.timeTo], [null, null, null]);
 });
+
+test('describeTarget: выбранный день с ограничением по времени не пишет «любое время»', () => {
+  const base = { id: 'appt:1', scenario: 'shiftDoctor', title: 'Врач-эндокринолог', current: '2026-10-08T10:00:00+03:00', onlyDay: '2026-10-05', anyTime: true, mode: 'auto', keepImproving: false, source: {} };
+  const withTime = ui.describeTarget({ ...base, timeFrom: '13:00' });
+  assert.doesNotMatch(withTime, /любое время/);
+  assert.match(withTime, /5 октября, время после 13:00/);
+  assert.match(ui.describeTarget(base), /5 октября, любое время/);
+});
+
+test('formFromTarget: условия из готовой цели собираются в ту же цель', () => {
+  const option = { id: 'appt:1', scenario: 'shiftDoctor', title: 'Врач-эндокринолог', current: '2026-10-08T10:00:00+03:00', address: 'улица Тестовая, д. 3, к. 1', source: { appointmentId: 1 } };
+  const defaults = {
+    when: 'earlier', day: '', dateFrom: '', dateTo: '', timeFrom: '', timeTo: '',
+    where: 'sameCampus', addressContains: '', respectTravel: true, mode: 'auto', purpose: 'unwell', afterBooking: 'stop',
+    addrAny: [], addrNone: [], doctor: 'any', docAny: [], docNone: [], open: null, whenPreset: 'asap', specPurposeId: null,
+  };
+  const forms = [
+    { whenPreset: 'custom', dateFrom: '2026-10-05', dateTo: '2026-10-05', timeFrom: '13:00' },
+    { whenPreset: 'asap' },
+    { whenPreset: 'sameDay' },
+    { whenPreset: 'evening' },
+    { whenPreset: 'work', mode: 'confirm', afterBooking: 'improve' },
+    { whenPreset: 'custom', dateFrom: '2026-12-01', dateTo: '2026-12-20', timeFrom: '09:00', timeTo: '14:00' },
+    { whenPreset: 'custom', timeTo: '11:00', where: 'list', addrAny: ['Тестовая'], addrNone: ['Шишкин лес'] },
+    { where: 'any', doctor: 'byName', docAny: ['Петров'], docNone: [] },
+  ];
+  for (const patch of forms) {
+    const t = ui.buildTarget(option, ui.normalizeForm({ ...defaults, ...patch }));
+    const back = ui.buildTarget(option, ui.normalizeForm(ui.formFromTarget(t, option, defaults)));
+    assert.deepEqual(back, t, JSON.stringify(patch));
+  }
+});

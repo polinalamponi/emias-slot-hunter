@@ -92,7 +92,17 @@
       return request('GET', path, undefined, retried);
     }
 
-    return { post, get, backoffUntil: () => backoffUntil, SessionError };
+    // GET с полисом и датой рождения в адресе запроса: так сайт ЕМИАС
+    // спрашивает цели визита для записи к врачу без направления
+    // (v7/inquiryPurpose/getInquiryPurpose). Запрос, как и все остальные,
+    // уходит только на сам emias.info.
+    function getForPatient(path, params) {
+      const id = session.identity();
+      const query = new URLSearchParams({ ...params, omsNumber: id.oms, birthDate: id.birth });
+      return request('GET', path + '?' + query.toString(), undefined, false);
+    }
+
+    return { post, get, getForPatient, backoffUntil: () => backoffUntil, SessionError };
   }
 
   const api = { createApi, SessionError };

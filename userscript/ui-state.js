@@ -81,14 +81,28 @@
         // должно неожиданно «уезжать». «Искать ещё раньше» — явный выбор.
         keepImproving: option.scenario !== 'bookReferral' && form.afterBooking === 'improve',
         mode: form.mode === 'confirm' ? 'confirm' : 'auto',
-        purpose: (option.source && option.source.needPurpose) ? (() => {
-          const chosen = INQUIRY_PURPOSES[form.purpose === 'documents' ? 'documents' : 'unwell'];
-          return { inquiryPurposeId: chosen.inquiryPurposeId, inquiryPurposeCode: chosen.inquiryPurposeCode };
-        })() : null,
+        purpose: option.scenario === 'bookSpeciality' ? specialityPurpose(option, form)
+          : (option.source && option.source.needPurpose) ? (() => {
+            const chosen = INQUIRY_PURPOSES[form.purpose === 'documents' ? 'documents' : 'unwell'];
+            return { inquiryPurposeId: chosen.inquiryPurposeId, inquiryPurposeCode: chosen.inquiryPurposeCode };
+          })() : null,
+      };
+    }
+
+    // Цель визита для записи без направления: из списка, который мастер
+    // получил от ЕМИАС (option.purposes), по умолчанию первая.
+    function specialityPurpose(option, form) {
+      const list = Array.isArray(option.purposes) ? option.purposes : [];
+      const chosen = list.find((p) => String(p.inquiryPurposeId) === String(form.specPurposeId)) || list[0];
+      if (!chosen) return null;
+      return {
+        inquiryPurposeId: chosen.inquiryPurposeId, inquiryPurposeCode: chosen.inquiryPurposeCode, title: chosen.title,
+        allowed: chosen.allowed || [], lpuTypeIds: chosen.lpuTypeIds || [],
       };
     }
 
     function purposeTitle(purpose) {
+      if (purpose.title) return purpose.title;
       const found = Object.values(INQUIRY_PURPOSES).find((p) => p.inquiryPurposeId === purpose.inquiryPurposeId);
       return found ? found.title : 'выбрана';
     }
@@ -96,7 +110,10 @@
     function describeTarget(t) {
       const parts = [];
       if (t.near) parts.push(`подгоняю ближе к ${human(t.near.start)}–${String(t.near.end).slice(11, 16)}`);
-      else if (t.onlyDay && t.anyTime) parts.push(`любое время ${dayHuman(t.onlyDay)}`);
+      // «Любое время» здесь значило «даже позже текущей записи» и спорило с
+      // ограничением по времени ниже («любое время 4 декабря, время после
+      // 13:00»). День называем отдельно, «любое время» — только без часов.
+      else if (t.onlyDay && t.anyTime) parts.push(t.timeFrom || t.timeTo ? dayHuman(t.onlyDay) : `${dayHuman(t.onlyDay)}, любое время`);
       else if (t.onlyDay && t.current) parts.push(`${dayHuman(t.onlyDay)}, раньше ${human(t.current)}`);
       else if (t.anyTime && t.current) parts.push('перенесу в выбранные даты');
       else if (t.onlyDay) parts.push(`только ${dayHuman(t.onlyDay)}`);
@@ -132,6 +149,7 @@
       // bookDoctor и bookLdp — запись по направлению без текущей записи, для неё
       // отдельная формулировка «Запишу к <специальность> / на <исследование> по
       // направлению до <дата>» вместо общего «<title>: …» — дата уже учтена в head.
+      if (t.scenario === 'bookSpeciality') return `Запишу к врачу «${t.title}» без направления, ${parts.join(', ')}`;
       if (byReferral) {
         const last = t.dateTo || t.deadline || null;
         const head = `Запишу ${t.scenario === 'bookLdp' ? 'на' : 'к'} ${t.title} по направлению` + (last ? ` до ${dayHuman(last)}` : '');
@@ -142,9 +160,13 @@
     }
 
     function describeDryRunItem(item) {
-      const head = item.waiting
-        ? `${item.title}: подходящих окошек пока нет, жду`
-        : `${item.title}: записал бы на ${human(item.would.startTime)} · ${item.would.address}`;
+      let head;
+      if (item.blocked) head = `${item.title}: сам охотник записать не сможет`;
+      else if (item.paused) head = `${item.title}: не успел проверить, ЕМИАС попросил паузу. Проверю на следующем цикле`;
+      else if (item.waiting) head = `${item.title}: подходящих окошек пока нет, жду`;
+      else if (item.would) head = `${item.title}: записал бы на ${human(item.would.startTime)} · ${item.would.address}`;
+      // Цель уже выполнена (например, запись к этому врачу уже есть): причина в заметке.
+      else head = `${item.title}: искать не нужно`;
       const warn = (item.warnings || []).map((w) => `\n  ⚠ ${w}`).join('');
       const notes = (item.notes || []).map((n) => `\n  · ${n}`).join('');
       return head + warn + notes;
@@ -260,6 +282,65 @@
       return [any.join(' или '), none.length ? 'кроме ' + none.join(', ') : ''].filter(Boolean).join(', ');
     }
 
+    // Строка фильтра ядра → теги мастера (обратное к tagsToFilter). Старая
+    // строка без кавычек — один тег «подходят».
+    function filterToTags(s) {
+      const str = String(s || '').trim();
+      if (!str) return { any: [], none: [] };
+      if (!str.includes('"')) return { any: [str], none: [] };
+      const any = [];
+      const none = [];
+      for (const part of str.split(';')) {
+        const m = part.trim().match(/^([+-]?)"(.*)"$/);
+        if (m) (m[1] === '-' ? none : any).push(m[2]);
+      }
+      return { any, none };
+    }
+
+    // Обратное к buildTarget: форма шага 2 по уже собранной цели. Нужна,
+    // чтобы «Изменить условия» открывал прежние условия, даже если мастер
+    // их не сохранил (поиск запускала версия до 0.1.8-test.7). defaults —
+    // форма по умолчанию из мастера. Что не удалось восстановить точно,
+    // обвязка узнаёт сравнением describeTarget до и после.
+    function formFromTarget(target, option, defaults) {
+      const t = target || {};
+      const f = { ...(defaults || {}), open: null };
+      const tf = t.timeFrom || '';
+      const tt = t.timeTo || '';
+      if (t.onlyDay && t.anyTime) {
+        Object.assign(f, { whenPreset: 'custom', dateFrom: t.onlyDay, dateTo: t.onlyDay, timeFrom: tf, timeTo: tt });
+      } else if (t.onlyDay && t.current) {
+        f.whenPreset = 'sameDay';
+      } else if (t.dateFrom || t.dateTo) {
+        Object.assign(f, { whenPreset: 'custom', dateFrom: t.dateFrom || '', dateTo: t.dateTo || '', timeFrom: tf, timeTo: tt });
+      } else if (!tf && tt === '12:00') f.whenPreset = 'morning';
+      else if (tf === '18:00' && !tt) f.whenPreset = 'evening';
+      else if (tf === '18:00' && tt === '09:00') f.whenPreset = 'work';
+      else if (tf || tt) Object.assign(f, { whenPreset: 'custom', dateFrom: '', dateTo: '', timeFrom: tf, timeTo: tt });
+      else f.whenPreset = 'asap';
+
+      if (!t.addressContains) f.where = 'any';
+      else if (option && option.address && t.addressContains === stripCampus(option.address)) f.where = 'sameCampus';
+      else {
+        const tags = filterToTags(t.addressContains);
+        Object.assign(f, { where: 'list', addrAny: tags.any, addrNone: tags.none });
+      }
+      if (t.doctorContains) {
+        const tags = filterToTags(t.doctorContains);
+        Object.assign(f, { doctor: 'byName', docAny: tags.any, docNone: tags.none });
+      } else f.doctor = 'any';
+      f.mode = t.mode === 'confirm' ? 'confirm' : 'auto';
+      f.afterBooking = t.keepImproving ? 'improve' : 'stop';
+      if (t.prefer) { f.preferUntil = t.prefer.until; f.preferTimeTo = t.prefer.timeTo || ''; }
+      if (t.near) { f.nearStart = t.near.start; f.nearEnd = t.near.end; }
+      if (t.purpose && t.purpose.inquiryPurposeId != null) {
+        if (option && option.scenario === 'bookSpeciality') f.specPurposeId = t.purpose.inquiryPurposeId;
+        else if (INQUIRY_PURPOSES.documents && t.purpose.inquiryPurposeId === INQUIRY_PURPOSES.documents.inquiryPurposeId) f.purpose = 'documents';
+        else f.purpose = 'unwell';
+      }
+      return f;
+    }
+
     function normalizeForm(form) {
       const f = { ...(form || {}) };
       // Готовые варианты «когда» из мастера (фраза на шаге 2) → when и время.
@@ -292,9 +373,9 @@
     }
 
     return {
-      normalizeForm, cleanTag, tagsToFilter, humanFilter,
+      normalizeForm, formFromTarget, filterToTags, cleanTag, tagsToFilter, humanFilter,
       buildTarget, describeTarget, describeDryRunItem, saveConfig, loadConfig, applyBookedUpdate, human, stripCampus, KEY,
-      INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline,
+      INQUIRY_PURPOSES, shouldShowThanks, bookedHeadline, specialityPurpose,
     };
   }
 

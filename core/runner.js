@@ -35,7 +35,13 @@
     }));
   }
 
-  function createRunner({ targets, api, session, timer, now, emit, config, filters }) {
+  function createRunner({ targets, api, session, timer, now, emit, config, filters, currentPerson }) {
+    // Цель помнит, для кого она настроена (personKey; null — для вошедшего
+    // человека). Если охотник сейчас переключён на другого, по такой цели не
+    // ищем и тем более не записываем: запись ушла бы на чужой полис.
+    const personOk = (t) => (t.personKey || null) === (currentPerson ? currentPerson() : null);
+    const NO_SLOTS = 'окошек на нужное время и место пока нет';
+    const PERSON_MISMATCH = 'Поиск настроен для другого человека из аккаунта. Откройте «Настроить охотника» и выберите, для кого искать';
     // running снова станет true при перезапуске, но старые запросы всё ещё
     // могут ждать ответа. Номер запуска не даёт им продолжить новую охоту.
     let runId = 0;
@@ -55,6 +61,16 @@
       pending: {},
       verifyFailedKey: {},
       leadershipHandlers: [],
+      // Счётчик изменений записей человека, которые сделал или заметил сам
+      // поиск: записал, перенёс, перевёл цель в перенос уже существующей
+      // записи. Нужен «изменить условия на ходу»: если, пока человек правил
+      // условия, поиск что-то записал, новые условия собраны по устаревшим
+      // данным и молча их применять нельзя.
+      changeSeq: 0,
+      lastPreview: null,
+      // Итог последней проверки по каждой цели («окошек пока нет» и т. п.):
+      // его показывает панель, а в журнал он пишется, только когда меняется.
+      lastResult: {},
     };
 
     const log = (msg) => emit('log', { at: now(), msg });
@@ -67,6 +83,7 @@
       state.byId = {};
       state.pending = {};
       state.verifyFailedKey = {};
+      state.lastResult = {};
       for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
       // Смена целей обнуляет подтверждение холостого прогона — иначе можно
       // было бы подтвердить одни цели, а незаметно подставить другие.
@@ -90,6 +107,14 @@
       if (t.scenario === 'bookLab') {
         return appts.find((a) => a.toBM && Number(a.toBM.id) === Number(s.samplingTypeId) && String(a.lpuId) === String(s.moId)) || null;
       }
+      // Без направления: запись к врачу той же специальности. Повторно к
+      // такому врачу ЕМИАС не записывает, поэтому её можно только переносить.
+      if (t.scenario === 'bookSpeciality') {
+        // Код группы (s.codes) и личные коды врачей, которых охотник уже видел
+        // в поиске (s.doctorSpecialityIds): в записи стоит личный код врача.
+        const codes = [...(s.codes || []), ...(s.doctorSpecialityIds || [])].map(String);
+        return appts.find((a) => a.toDoctor && a.toDoctor.specialityId != null && codes.includes(String(a.toDoctor.specialityId))) || null;
+      }
       if (t.scenario === 'bookDoctor' || t.scenario === 'bookLdp') {
         if (s.referralId == null) return null;
         const kind = t.scenario === 'bookDoctor' ? 'toDoctor' : 'toLdp';
@@ -104,18 +129,22 @@
     // этой записи и дальше ищет слот раньше неё. Без этого охотник продолжал
     // искать новую запись по уже занятому направлению и получал от ЕМИАС
     // ошибку на каждой проверке. Возвращает true, если цель изменилась.
-    function adoptExisting(t, appts) {
+    // byId и quiet нужны пробной проверке новых условий во время поиска
+    // (preview): она работает на своей копии целей и ничего не сообщает
+    // наружу, иначе обвязка сохранила бы изменения не той цели.
+    function adoptExisting(t, appts, byId = state.byId, quiet = false) {
       const a = existingAppointment(t, appts);
       if (!a || !a.startTime) return false;
       const when = a.startTime.slice(0, 16).replace('T', ' ');
+      const already = t.scenario === 'bookSpeciality' ? 'к этому врачу уже есть запись' : 'по направлению уже есть запись';
       if (t.keepImproving === false) {
-        const message = `по направлению уже есть запись на ${when}`;
-        state.byId[t.id] = { state: 'done', note: message };
-        emit('targetDone', { targetId: t.id, title: t.title, message });
+        const message = `${already} на ${when}`;
+        byId[t.id] = { state: 'done', note: message };
+        if (!quiet) emit('targetDone', { targetId: t.id, title: t.title, message });
         return true;
       }
       t.current = a.startTime + '+03:00';
-      if (t.scenario === 'bookDoctor') {
+      if (t.scenario === 'bookDoctor' || t.scenario === 'bookSpeciality') {
         t.source = {
           ...t.source, appointmentId: a.id, lpuId: a.lpuId || t.source.lpuId,
           specialityName: (a.toDoctor && a.toDoctor.specialityName) || t.title,
@@ -128,7 +157,9 @@
         t.source = { ...t.source, appointmentId: a.id, moId: a.lpuId || t.source.moId };
         t.scenario = 'shiftLab';
       }
-      log(`${t.title}: по направлению уже есть запись на ${when}, ищу время раньше и перенесу`);
+      if (quiet) return true;
+      state.changeSeq++;
+      log(`${t.title}: ${already} на ${when}, ищу время раньше и перенесу`);
       // Обвязка сохраняет цели отдельно (см. C1 в finish()), поэтому новые
       // current/source/scenario отдаём событием, как и после своей записи.
       emit('targetUpdated', { targetId: t.id, title: t.title, current: t.current, source: t.source, scenario: t.scenario });
@@ -164,18 +195,25 @@
       return w;
     }
 
-    async function dryRun() {
+    // Отчёт холостого прогона по списку целей list. byId и quiet — как у
+    // adoptExisting: обычный прогон работает с целями раннера, пробный
+    // (preview) — с копией.
+    async function buildReport(list, byId, quiet) {
       const appts = await appointments();
       const items = [];
-      for (const t of state.list) {
-        adoptExisting(t, appts);
-        if (state.byId[t.id].state === 'done') {
-          items.push({ targetId: t.id, title: t.title, would: null, waiting: false, warnings: [], notes: [state.byId[t.id].note] });
+      for (const t of list) {
+        if (!personOk(t)) {
+          items.push({ targetId: t.id, title: t.title, would: null, waiting: true, warnings: [PERSON_MISMATCH], notes: [] });
+          continue;
+        }
+        adoptExisting(t, appts, byId, quiet);
+        if (byId[t.id].state === 'done') {
+          items.push({ targetId: t.id, title: t.title, would: null, waiting: false, warnings: [], notes: [byId[t.id].note] });
           continue;
         }
         let r;
         try {
-          r = await targets.search(t, { now: now(), appointments: appts });
+          r = await targets.search(t, { now: now(), appointments: appts, verifyAddresses: true });
         } catch (e) {
           // Холостой прогон не должен падать целиком из-за одной сбойной
           // цели — иначе человек не увидит отчёт по остальным целям и не
@@ -186,18 +224,94 @@
           });
           continue;
         }
+        // Запись без направления: личные коды врачей становятся известны только
+        // после поиска (см. targets.js), поэтому уже существующую запись к
+        // такому врачу ищем ещё раз сейчас, а не только перед поиском.
+        if (t.scenario === 'bookSpeciality' && adoptExisting(t, appts, byId, quiet)) {
+          if (byId[t.id].state === 'done') {
+            items.push({ targetId: t.id, title: t.title, would: null, waiting: false, warnings: [], notes: [byId[t.id].note] });
+            continue;
+          }
+          try { r = await targets.search(t, { now: now(), appointments: appts, verifyAddresses: true }); } catch (e) {
+            items.push({ targetId: t.id, title: t.title, would: null, waiting: true, warnings: ['Проверка не выполнена: ' + (e && e.message)], notes: [] });
+            continue;
+          }
+        }
         const best = r.candidates[0] || null;
+        if (best && targets.precheck) {
+          let pc = null;
+          try { pc = await targets.precheck(t, best); } catch (e) { pc = null; }
+          if (pc && pc.blocked) {
+            items.push({ targetId: t.id, title: t.title, would: null, waiting: false, blocked: true, warnings: [pc.message], notes: r.notes });
+            continue;
+          }
+        }
         items.push({
           targetId: t.id, title: t.title,
           would: best ? { ...best.slot, address: best.address } : null,
           waiting: !best,
-          warnings: buildWarnings(t, best, r, appts),
-          notes: r.notes,
+          paused: !best && !!r.paused,
+          warnings: [...(r.addressWarnings || []), ...buildWarnings(t, best, r, appts)],
+          notes: [...(r.notes || []), ...(r.info || [])],
         });
       }
-      const report = { id: hash({ list: state.list, at: now() }), items, targetsHash: gateFingerprint(state.list) };
+      return { id: hash({ list, at: now() }), items, targetsHash: gateFingerprint(list) };
+    }
+
+    async function dryRun() {
+      const report = await buildReport(state.list, state.byId, false);
       state.lastReport = report;
       return report;
+    }
+
+    // Изменить условия на ходу, шаг 1: холостой прогон по новым целям, пока
+    // поиск идёт по старым. Цели раннера, подтверждение и состояние не
+    // трогаем, событий не шлём: идущий поиск продолжается как шёл.
+    async function preview(list) {
+      const seq = state.changeSeq;
+      const copy = list.map((t) => ({ ...t }));
+      const byId = {};
+      for (const t of copy) byId[t.id] = { state: 'idle', note: '' };
+      const report = await buildReport(copy, byId, true);
+      // Отпечаток считаем по тем целям, что пришли, а не по копии: прогон мог
+      // перевести копию в перенос, а применяться будут исходные цели.
+      const out = { ...report, targetsHash: gateFingerprint(list), preview: true };
+      state.lastPreview = { report: out, list: list.map((t) => ({ ...t })), seq };
+      return out;
+    }
+
+    // Изменить условия на ходу, шаг 2: подменить цели без остановки. Только
+    // по отчёту последнего preview() и только если за это время поиск
+    // ничего не записал и не перенёс: иначе условия собраны по старым
+    // данным. Идущая проверка по старым целям прерывается (номер запуска
+    // меняется), следующая проверка уже по новым, через обычный интервал.
+    function replaceTargets(reportId) {
+      const p = state.lastPreview;
+      if (!p || p.report.id !== reportId) throw new Error('проверка новых условий устарела, проверьте их ещё раз');
+      if (!state.running) {
+        const e = new Error('поиск уже не идёт, запустите его заново');
+        e.code = 'notRunning';
+        throw e;
+      }
+      if (p.seq !== state.changeSeq) {
+        const e = new Error('пока вы меняли условия, охотник записал или перенёс запись. Проверьте условия заново');
+        e.code = 'changed';
+        throw e;
+      }
+      state.lastPreview = null;
+      runId++;
+      timer.cancel();
+      state.list = p.list.map((t) => ({ ...t }));
+      state.byId = {};
+      state.pending = {};
+      state.verifyFailedKey = {};
+      state.lastResult = {};
+      for (const t of state.list) state.byId[t.id] = { state: 'idle', note: '' };
+      state.confirmed = gateFingerprint(state.list);
+      state.lastReport = null;
+      log('Условия поиска изменены, поиск продолжается');
+      schedule();
+      return { ok: true, targetsHash: state.confirmed };
     }
 
     function confirmDryRun(id) {
@@ -261,12 +375,16 @@
     async function finish(t, cand, id) {
       const cancelled = { ok: false, verified: false, cancelled: true, message: 'поиск остановлен или изменён' };
       if (!canContinue(id)) return cancelled;
+      if (!personOk(t)) return { ok: false, verified: false, message: PERSON_MISMATCH, action: null };
       const appts = await appointments();
       if (!canContinue(id)) return cancelled;
       // Уже отправленную запись нельзя отменить остановкой таймера:
       // её результат всё равно проверяем и сообщаем человеку.
       const res = await targets.act(t, cand, { now: now(), appointments: appts, canContinue: () => canContinue(id) });
       if (res.cancelled) return cancelled;
+
+      // Запись могла измениться (в том числе «записано, но не проверено»).
+      if (res.ok) state.changeSeq++;
 
       if (res.ok && res.verified) {
         // Время записи до переноса: обвязка показывает, на сколько стало
@@ -276,7 +394,7 @@
         delete state.verifyFailedKey[t.id];
         if (t.keepImproving && res.newAppointment) {
           t.current = res.newAppointment.startTime + '+03:00';
-          const wasBookDoctor = t.scenario === 'bookDoctor';
+          const wasBookDoctor = t.scenario === 'bookDoctor' || t.scenario === 'bookSpeciality';
           t.source = { ...t.source, appointmentId: res.newAppointment.id, moId: res.newAppointment.lpuId || t.source.moId };
           if (wasBookDoctor) {
             // Как и bookLab → shiftLab: после первой успешной записи по направлению
@@ -389,6 +507,7 @@
             // цель не пропускаем, в отличие от 'done' и 'stopped'.
             if (st.state === 'done' || st.state === 'stopped') continue;
             if (state.pending[t.id]) continue; // ждём решения пользователя
+            if (!personOk(t)) { state.byId[t.id] = { ...st, note: PERSON_MISMATCH }; continue; }
 
             // Запись по направлению могла появиться во время работы (в том
             // числе руками на сайте) — тогда переходим в перенос, а не ищем
@@ -408,6 +527,10 @@
             if (!canContinue(id)) return;
             const r = await targets.search(t, { now: now(), appointments: appts });
             if (!canContinue(id)) return;
+            // Запись к такому врачу уже есть (узнали по личному коду врача из
+            // этого поиска): не записываем повторно. Цель либо завершилась,
+            // либо стала переносом этой записи и продолжит со следующего цикла.
+            if (t.scenario === 'bookSpeciality' && adoptExisting(t, appts)) continue;
 
             if (r.action === 'stopTarget') {
               const message = (r.notes && r.notes.join('; ')) || 'цель остановлена';
@@ -426,9 +549,14 @@
             }
 
             if (!r.candidates.length) {
-              if (r.notes && r.notes.length) log(`${t.title}: ${r.notes.join('; ')}`);
+              const msg = (r.notes && r.notes.length) ? r.notes.join('; ') : NO_SLOTS;
+              // Строка на каждую проверку: по ней видно, что поиск жив.
+              // Пояснения про отсеянные кабинеты (r.info) сюда не идут.
+              log(`${t.title}: ${msg}`);
+              state.lastResult[t.id] = msg;
               continue;
             }
+            delete state.lastResult[t.id];
 
             const cand = r.candidates[0];
             const key = candidateKey(cand);
@@ -488,7 +616,7 @@
         lastCheckAt: state.lastCheckAt,
         lastOkAt: state.lastOkAt,
         sessionRefreshedAt: session.refreshedAt,
-        targets: state.list.map((t) => ({ id: t.id, title: t.title, current: t.current || null, ...state.byId[t.id] })),
+        targets: state.list.map((t) => ({ id: t.id, title: t.title, current: t.current || null, ...state.byId[t.id], lastResult: state.lastResult[t.id] || null })),
         pending: Object.keys(state.pending),
       };
     }
@@ -505,7 +633,7 @@
       return () => { state.leadershipHandlers = state.leadershipHandlers.filter((f) => f !== fn); };
     }
 
-    return { setTargets, dryRun, confirmDryRun, start, stop, tick, answer, status, onLeadership };
+    return { setTargets, dryRun, preview, replaceTargets, confirmDryRun, start, stop, tick, answer, status, onLeadership };
   }
 
   const api = { createRunner };

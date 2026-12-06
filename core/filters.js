@@ -57,7 +57,9 @@
   function addressMatches(address, s) {
     const f = parseAddressFilter(s);
     if (!f.any.length && !f.none.length) return true;
-    const a = String(address || '').toLowerCase().replace(/ё/g, 'е');
+    // Пробелы приводим к одному обычному так же, как в ключах фильтра: иначе
+    // двойной или неразрывный пробел в адресе от ЕМИАС отсёк бы нужное здание.
+    const a = String(address || '').replace(/\s+/g, ' ').trim().toLowerCase().replace(/ё/g, 'е');
     if (f.none.some((kw) => a.includes(kw))) return false;
     if (!f.any.length) return true;
     return f.any.some((kw) => a.includes(kw));
@@ -112,7 +114,49 @@
       return true;
     }
 
-    function pickSlots({ slots, target: t, now, appointments, addressOf }) {
+    // anyTime («перенести в выбранные даты, даже позже текущей записи»)
+    // нужен, только пока текущая запись вне выбранных дней, времени и адреса.
+    // Как только запись туда попала (охотник перенёс её или она там и была),
+    // искать дальше имеет смысл только раньше неё. Иначе при «после записи
+    // искать ещё раньше» охотник гонял запись по кругу внутри дня: 9:36 →
+    // 8:00 (ближе к текущей) → 9:36 (теперь ближе она) → …
+    function currentInWindow(t, appointments) {
+      if (!t.current) return false;
+      const day = String(t.current).slice(0, 10);
+      if (t.onlyDay && day !== t.onlyDay) return false;
+      if (t.dateFrom && day < t.dateFrom) return false;
+      if (t.dateTo && day > t.dateTo) return false;
+      const hhmm = slotHHMM(t.current);
+      if (t.timeFrom && t.timeTo && t.timeFrom > t.timeTo) {
+        if (hhmm < t.timeFrom && hhmm > t.timeTo) return false;
+      } else {
+        if (t.timeFrom && hhmm < t.timeFrom) return false;
+        if (t.timeTo && hhmm > t.timeTo) return false;
+      }
+      if (t.addressContains) {
+        const selfId = t.selfId != null ? t.selfId : (t.source && t.source.appointmentId);
+        const self = (appointments || []).find((a) => String(a.id) === String(selfId));
+        if (!self || !addressMatches(self.lpuAddress, t.addressContains)) return false;
+      }
+      return true;
+    }
+
+    // Цель с учётом текущей записи: anyTime снимается, если запись уже в
+    // выбранном окне (см. currentInWindow). И отбор, и порядок кандидатов
+    // считаются по ней.
+    // Только при «после записи искать ещё раньше» (keepImproving): без него
+    // цель после первого переноса выполнена и кругов не бывает, а запрос
+    // «в этот день в любое время» человек мог сделать сознательно. И не для
+    // onlyIfConflict: там запись нужно увести из конфликта и внутри окна.
+    function effectiveTarget(t, appointments) {
+      if (!t.anyTime || !t.current || t.near || !t.keepImproving || t.onlyIfConflict) return t;
+      // Окно задают дни (мастер ставит anyTime только с днём или датами).
+      if (!t.onlyDay && !t.dateFrom && !t.dateTo) return t;
+      return currentInWindow(t, appointments) ? { ...t, anyTime: false } : t;
+    }
+
+    function pickSlots({ slots, target, now, appointments, addressOf }) {
+      const t = effectiveTarget(target, appointments);
       const cur = t.current ? toMs(t.current) : null;
       const ok = [];
       const rejected = [];
@@ -172,7 +216,7 @@
     // parseAddressFilter/addressMatches отдаем и здесь: коллеги берут соседей
     // через фабрики (createTargets({ filters })), и targets.search() зовёт
     // именно filters.addressMatches.
-    return { pickSlots, travelOk, slotComparator, addressMatches };
+    return { pickSlots, travelOk, slotComparator, addressMatches, effectiveTarget };
   }
 
   const api = { createFilters, parseAddressFilter, addressMatches };
