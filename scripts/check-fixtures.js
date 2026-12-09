@@ -22,7 +22,7 @@ function scanTree(rootDir) {
   (function walk(dir) {
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const p = path.join(dir, e.name);
-      const relPath = path.relative(rootDir, p);
+      const relPath = path.relative(rootDir, p).split(path.sep).join('/'); // на Windows разделитель \, правила ниже пишут через /
       if (shouldSkip(relPath)) continue;
       if (e.isDirectory()) { walk(p); continue; }
       if (!/\.(js|json|md)$/.test(e.name)) continue;

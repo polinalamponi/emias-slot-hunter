@@ -15,7 +15,10 @@ const ORDER = [
 // ПЕРЕД // ==UserScript==, из-за чего Tampermonkey мог не опознать шапку.
 // Берём строго блок от // ==UserScript== до // ==/UserScript==: комментарии
 // вокруг него (даже начинающиеся с «// @») в шапку не попадут.
-const headerLines = fs.readFileSync(path.join(ROOT, 'userscript/header.js'), 'utf8').split('\n');
+// Git на Windows (core.autocrlf=true) отдаёт файлы с CRLF. Читаем всё с
+// переводами строк LF, иначе шапка не разберётся, а dist разойдётся с CI.
+const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8').replace(/\r\n/g, '\n');
+const headerLines = read('userscript/header.js').split('\n');
 const metaStart = headerLines.findIndex((l) => l.trim() === '// ==UserScript==');
 const metaEnd = headerLines.findIndex((l) => l.trim() === '// ==/UserScript==');
 if (metaStart < 0 || metaEnd < metaStart) throw new Error('userscript/header.js: не найден блок ==UserScript==');
@@ -24,7 +27,7 @@ const header = headerLines.slice(metaStart, metaEnd + 1)
 
 const parts = ORDER
   .filter((f) => fs.existsSync(path.join(ROOT, f)))
-  .map((f) => `/* ---- ${f} ---- */\n${fs.readFileSync(path.join(ROOT, f), 'utf8')}`);
+  .map((f) => `/* ---- ${f} ---- */\n${read(f)}`);
 
 const bundle = `${header}\n\n(function () {\n'use strict';\n${parts.join('\n')}\n})();\n`;
 

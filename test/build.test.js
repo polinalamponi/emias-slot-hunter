@@ -13,4 +13,5 @@ test('сборка создаёт userscript с метаданными и код
   assert.match(out, /@match\s+https:\/\/emias\.info\/\*/);
   assert.match(out, /EmiasCore/);
   assert.ok(!out.includes('require('), 'в собранном файле не должно остаться require()');
+  assert.ok(!out.includes('\r'), 'сборка только с LF — иначе dist на Windows не совпадёт с CI');
 });

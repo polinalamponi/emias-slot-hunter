@@ -16,7 +16,9 @@ function split() {
   const src = fs.readFileSync(DIST, 'utf8');
   const end = src.indexOf('// ==/UserScript==');
   assert.ok(src.startsWith('// ==UserScript==') && end > 0, 'файл должен начинаться с шапки userscript');
-  const meta = src.slice(0, end).split('\n')
+  // \r?\n: с CRLF регулярка ниже не совпала бы ни с одной строкой, и проверки
+  // «нет @require / @connect» молча прошли бы на пустом списке.
+  const meta = src.slice(0, end).split(/\r?\n/)
     .map((l) => l.match(/^\/\/ @(\S+)\s*(.*)$/)).filter(Boolean)
     .map((m) => ({ key: m[1], value: m[2].trim() }));
   return { meta, body: src.slice(end) };
