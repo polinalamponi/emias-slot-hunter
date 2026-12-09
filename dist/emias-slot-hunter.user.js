@@ -402,6 +402,12 @@
 
     return {
       read, refresh,
+      // После выхода с сайта своя копия токенов не нужна: стираем, чтобы
+      // живой refresh-токен не оставался в браузере (общий компьютер).
+      forget: () => {
+        auth = null;
+        try { storage.removeItem(MY_KEY); } catch (e) { /* приватный режим */ }
+      },
       token: () => (auth || read()).access,
       setAuth: (a) => { auth = a; },
       identity: () => identity,
@@ -2164,7 +2170,10 @@
     async function init(opts = {}) {
       // Бросает понятную ошибку, если входа в ЕМИАС нет вовсе — не глотаем.
       session.read();
-      if (!opts.identity && !siteLoggedIn()) throw new Error('нет входа в ЕМИАС: войдите на сайте и попробуйте снова');
+      if (!opts.identity && !siteLoggedIn()) {
+        session.forget();
+        throw new Error('нет входа в ЕМИАС: войдите на сайте и попробуйте снова');
+      }
       const id = opts.identity || await identityFromStorage();
       if (!id.oms || !id.birth) {
         throw new IdentityError('не удалось определить полис и дату рождения. Откройте раздел «Записи» на сайте и попробуйте снова');
