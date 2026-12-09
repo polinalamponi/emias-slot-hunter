@@ -1,0 +1,2 @@
+# LF everywhere: dist must match CI byte for byte, also on Windows
+* text=auto eol=lf
