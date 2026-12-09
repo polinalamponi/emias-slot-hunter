@@ -69,6 +69,12 @@
 
     return {
       read, refresh,
+      // После выхода с сайта своя копия токенов не нужна: стираем, чтобы
+      // живой refresh-токен не оставался в браузере (общий компьютер).
+      forget: () => {
+        auth = null;
+        try { storage.removeItem(MY_KEY); } catch (e) { /* приватный режим */ }
+      },
       token: () => (auth || read()).access,
       setAuth: (a) => { auth = a; },
       identity: () => identity,

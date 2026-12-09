@@ -286,8 +286,17 @@ for (const [label, siteAuth] of [
       assert.match(err.message, /войдите/i);
       return true;
     });
+    assert.equal(e.storage.getItem('emiasSlotHunter:auth'), null, 'после выхода своя копия токенов стёрта');
   });
 }
+
+test('init: сайт залогинен — своя копия токенов остаётся', async () => {
+  const e = env();
+  e.storage.setItem('emiasSlotHunter:auth', OWN_AUTH);
+  const h = create({ storage: e.storage, fetch: e.fetchFn, now, timer: fakeTimer(), channel: null, modules });
+  await h.init().catch(() => {});
+  assert.equal(e.storage.getItem('emiasSlotHunter:auth'), OWN_AUTH);
+});
 
 test('identityFromStorage: policy/list отвечает потерей сессии — распространяется как SessionError, а не как IdentityError', async () => {
   const e = env();
